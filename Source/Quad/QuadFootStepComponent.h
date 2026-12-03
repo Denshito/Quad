@@ -8,6 +8,14 @@ class USkeletalMeshComponent;
 class UQuadFootInteractionComponent;
 
 UENUM(BlueprintType)
+enum class EQuadLegControlMode : uint8
+{
+	LeftStick,
+	DirectButtons,
+	Sequential
+};
+
+UENUM(BlueprintType)
 enum class EQuadFootPhase : uint8
 {
 	Planted,
@@ -35,6 +43,31 @@ public:
 
 	UFUNCTION(BlueprintCallable, Category="Quad|Foot Step")
 	void ConfirmFootPlacement();
+
+	UFUNCTION(BlueprintCallable, Category="Quad|Controls")
+	void CycleControlMode();
+
+	// Leg IDs match the existing pose arrays: LU=0, LD=1, RD=2, RU=3.
+	UFUNCTION(BlueprintCallable, Category="Quad|Controls")
+	void HandleLegControlButton(int32 LegID, bool bPressed);
+
+	UFUNCTION(BlueprintPure, Category="Quad|Controls")
+	FString GetControlModeLabel() const;
+
+	UPROPERTY(BlueprintReadOnly, Category="Quad|Controls")
+	EQuadLegControlMode ControlMode = EQuadLegControlMode::LeftStick;
+
+	UPROPERTY(BlueprintReadOnly, Category="Quad|Controls")
+	EQuadLegControlMode PendingControlMode = EQuadLegControlMode::LeftStick;
+
+	UPROPERTY(BlueprintReadOnly, Category="Quad|Controls")
+	bool bControlModeChangePending = false;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Quad|Controls", meta=(ClampMin="0.01", ClampMax="1.0"))
+	float TriggerPressThreshold = 0.2f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Quad|Controls")
+	bool bShowControlMode = true;
 
 	UFUNCTION(BlueprintCallable, Category="Quad|Foot Step")
 	void AdvanceFootStep(float DeltaSeconds, float LiftClearance, float MoveSpeed, float MinKneeBend, float MaxKneeBend);
@@ -66,6 +99,19 @@ public:
 	float ProbeDistance = 60.0f;
 
 private:
+	friend class FQuadLegControlsTest;
+
+	void PollControlInput();
+	void ProcessControlRequests();
+	void BeginFootSelection(int32 RequestedID);
+	void ConfirmFootPlacementInternal();
+	int32 PendingLegID = INDEX_NONE;
+	int32 DirectControlLegID = INDEX_NONE;
+	int32 LastControlledLegID = 0;
+	bool bControlLandingRequested = false;
+	bool LegButtonsDown[4] = {};
+	bool bModeButtonDown = false;
+
 	struct FLeg
 	{
 		FVector HipLocal;

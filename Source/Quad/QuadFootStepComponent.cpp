@@ -3,6 +3,8 @@
 #include "Components/PrimitiveComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Engine/World.h"
+#include "Engine/Engine.h"
+#include "InputCoreTypes.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerController.h"
 #include "Math/RotationMatrix.h"
@@ -57,6 +59,14 @@ bool UQuadFootStepComponent::InitializeFootSteps(USkeletalMeshComponent* Skeleta
 	Mesh = SkeletalMesh;
 	Legs.Reset();
 	ActiveLegID = FocusedLegID = LastRequestedID = INDEX_NONE;
+	PendingLegID = DirectControlLegID = INDEX_NONE;
+	LastControlledLegID = 0;
+	ControlMode = PendingControlMode = EQuadLegControlMode::LeftStick;
+	bControlModeChangePending = bControlLandingRequested = bModeButtonDown = false;
+	for (bool& bDown : LegButtonsDown)
+	{
+		bDown = false;
+	}
 	Phase = EQuadFootPhase::Planted;
 	AimInput = FVector2D::ZeroVector;
 	ConfirmRequested = CandidateValid = false;
@@ -123,7 +133,8 @@ bool UQuadFootStepComponent::InitializeFootSteps(USkeletalMeshComponent* Skeleta
 
 void UQuadFootStepComponent::RequestFootSelection(const int32 RequestedID)
 {
-	if (Interaction && Interaction->bDispatching)
+	if (ControlMode != EQuadLegControlMode::LeftStick || bControlModeChangePending
+		|| (Interaction && Interaction->bDispatching))
 	{
 		return;
 	}
@@ -136,8 +147,13 @@ void UQuadFootStepComponent::RequestFootSelection(const int32 RequestedID)
 	{
 		return;
 	}
+	BeginFootSelection(RequestedID);
+}
 
+void UQuadFootStepComponent::BeginFootSelection(const int32 RequestedID)
+{
 	FocusedLegID = RequestedID;
+	LastControlledLegID = RequestedID;
 	AimInput = FVector2D::ZeroVector;
 	if (Interaction && Interaction->GetGripMode(RequestedID) != EQuadGripMode::None)
 	{
@@ -162,6 +178,140 @@ void UQuadFootStepComponent::RequestFootSelection(const int32 RequestedID)
 	LiftRoute.Reset();
 	LiftDiagnostic.Reset();
 	Phase = EQuadFootPhase::Raising;
+}
+
+void UQuadFootStepComponent::CycleControlMode()
+{
+	if (Interaction && Interaction->bDispatching)
+	{
+		return;
+	}
+	const EQuadLegControlMode From = bControlModeChangePending ? PendingControlMode : ControlMode;
+	PendingControlMode = static_cast<EQuadLegControlMode>((static_cast<uint8>(From) + 1) % 3);
+	bControlModeChangePending = true;
+	PendingLegID = DirectControlLegID = INDEX_NONE;
+	bControlLandingRequested = true;
+}
+
+void UQuadFootStepComponent::HandleLegControlButton(const int32 LegID, const bool bPressed)
+{
+	if (!Legs.IsValidIndex(LegID) || bControlModeChangePending || (Interaction && Interaction->bDispatching))
+	{
+		return;
+	}
+	if (ControlMode == EQuadLegControlMode::DirectButtons)
+	{
+		if (bPressed)
+		{
+			DirectControlLegID = PendingLegID = LegID;
+			bControlLandingRequested = Phase != EQuadFootPhase::Planted;
+		}
+		else if (DirectControlLegID == LegID)
+		{
+			DirectControlLegID = PendingLegID = INDEX_NONE;
+			bControlLandingRequested = true;
+		}
+	}
+	else if (ControlMode == EQuadLegControlMode::Sequential && bPressed)
+	{
+		if (LegID == 3) // RT: plant without selecting another leg.
+		{
+			PendingLegID = INDEX_NONE;
+			bControlLandingRequested = true;
+		}
+		else if (LegID == 1 || LegID == 2)
+		{
+			const int32 From = PendingLegID != INDEX_NONE ? PendingLegID : LastControlledLegID;
+			PendingLegID = (From + (LegID == 2 ? 3 : 1)) % 4;
+			bControlLandingRequested = Phase != EQuadFootPhase::Planted;
+		}
+	}
+}
+
+void UQuadFootStepComponent::ProcessControlRequests()
+{
+	if (bControlLandingRequested)
+	{
+		ConfirmFootPlacementInternal();
+		if (Phase != EQuadFootPhase::Planted)
+		{
+			return;
+		}
+		bControlLandingRequested = false;
+	}
+	if (Phase != EQuadFootPhase::Planted)
+	{
+		return;
+	}
+	if (bControlModeChangePending)
+	{
+		ControlMode = PendingControlMode;
+		bControlModeChangePending = false;
+		LastRequestedID = INDEX_NONE;
+		AimInput = FVector2D::ZeroVector;
+	}
+	else if (Legs.IsValidIndex(PendingLegID))
+	{
+		const int32 Next = PendingLegID;
+		PendingLegID = INDEX_NONE;
+		BeginFootSelection(Next);
+	}
+}
+
+void UQuadFootStepComponent::PollControlInput()
+{
+	const APawn* Pawn = Cast<APawn>(GetOwner());
+	const APlayerController* PC = Pawn ? Cast<APlayerController>(Pawn->GetController()) : nullptr;
+	const bool bLocal = PC && PC->IsLocalController();
+	const bool bModeDown = bLocal && (PC->IsInputKeyDown(EKeys::Gamepad_DPad_Up) || PC->IsInputKeyDown(EKeys::Tab));
+	if (bModeDown && !bModeButtonDown)
+	{
+		CycleControlMode();
+	}
+	bModeButtonDown = bModeDown;
+	const float Threshold = FMath::Clamp(TriggerPressThreshold, 0.01f, 1.0f);
+	const bool Buttons[] = {
+		bLocal && PC->GetInputAnalogKeyState(EKeys::Gamepad_LeftTriggerAxis) >= Threshold,
+		bLocal && PC->IsInputKeyDown(EKeys::Gamepad_LeftShoulder),
+		bLocal && PC->IsInputKeyDown(EKeys::Gamepad_RightShoulder),
+		bLocal && PC->GetInputAnalogKeyState(EKeys::Gamepad_RightTriggerAxis) >= Threshold
+	};
+	for (int32 Index = 0; Index < UE_ARRAY_COUNT(Buttons); ++Index)
+	{
+		if (Buttons[Index] != LegButtonsDown[Index])
+		{
+			const int32 LegID = ControlMode == EQuadLegControlMode::DirectButtons ? 3 - Index : Index;
+			HandleLegControlButton(LegID, Buttons[Index]);
+			LegButtonsDown[Index] = Buttons[Index];
+		}
+	}
+	if (bLocal && bShowControlMode && GEngine)
+	{
+		GEngine->AddOnScreenDebugMessage(reinterpret_cast<uint64>(this), 0.1f, FColor::Cyan, GetControlModeLabel());
+	}
+}
+
+FString UQuadFootStepComponent::GetControlModeLabel() const
+{
+	const auto Name = [](const EQuadLegControlMode Mode) -> const TCHAR*
+	{
+		switch (Mode)
+		{
+		case EQuadLegControlMode::DirectButtons: return TEXT("4 buttons (hold / release)");
+		case EQuadLegControlMode::Sequential: return TEXT("RB clockwise / LB counterclockwise / RT plant");
+		default: return TEXT("Left stick / RB plant");
+		}
+	};
+	FString Label = FString::Printf(TEXT("Leg control: %s | D-pad Up / Tab: change"), Name(ControlMode));
+	if (bControlModeChangePending)
+	{
+		Label += FString::Printf(TEXT(" | Land first -> %s"), Name(PendingControlMode));
+	}
+	else if (bControlLandingRequested && Phase != EQuadFootPhase::Planted)
+	{
+		Label += TEXT(" | Waiting to land (right stick: adjust)");
+	}
+	return Label;
 }
 
 void UQuadFootStepComponent::SetFootAimInput(const FVector2D Input)
@@ -355,6 +505,14 @@ void UQuadFootStepComponent::AdvanceGrips(const float DeltaSeconds, const float 
 }
 
 void UQuadFootStepComponent::ConfirmFootPlacement()
+{
+	if (ControlMode == EQuadLegControlMode::LeftStick && !bControlModeChangePending)
+	{
+		ConfirmFootPlacementInternal();
+	}
+}
+
+void UQuadFootStepComponent::ConfirmFootPlacementInternal()
 {
 	if (Interaction && Interaction->bDispatching)
 	{
@@ -685,6 +843,8 @@ void UQuadFootStepComponent::AdvanceFootStep(const float DeltaSeconds, const flo
 	{
 		return;
 	}
+	PollControlInput();
+	ProcessControlRequests();
 	if (Phase == EQuadFootPhase::PreparingLift
 		&& !Mesh->GetComponentLocation().Equals(PreparedBodyPose.GetLocation(), 0.1))
 	{
@@ -701,8 +861,18 @@ void UQuadFootStepComponent::AdvanceFootStep(const float DeltaSeconds, const flo
 	for (float Remaining = FMath::Min(DeltaSeconds, 0.2f);
 		Phase != EQuadFootPhase::Planted && Legs.IsValidIndex(ActiveLegID) && Remaining > KINDA_SMALL_NUMBER; Remaining -= MaxStep)
 	{
+		// Retry across lift completion and invalid/obstructed landing candidates.
+		if (bControlLandingRequested)
+		{
+			ConfirmFootPlacementInternal();
+			if (Phase == EQuadFootPhase::Planted)
+			{
+				break;
+			}
+		}
 		AdvanceSubstep(FMath::Min(Remaining, MaxStep), Clearance, Speed, MinKneeBend, MaxKneeBend);
 	}
+	ProcessControlRequests();
 }
 
 void UQuadFootStepComponent::AdvanceSubstep(const float DeltaSeconds, const float Clearance,
@@ -795,6 +965,11 @@ void UQuadFootStepComponent::AdvanceSubstep(const float DeltaSeconds, const floa
 				{
 					LiftRoute.Reset();
 					BeginLowering();
+				}
+				else if (bControlLandingRequested)
+				{
+					LiftRoute.Reset();
+					Phase = EQuadFootPhase::Aiming;
 				}
 				ConfirmRequested = false;
 			}

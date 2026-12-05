@@ -1,6 +1,7 @@
 #include "QuadFootStepComponent.h"
 
 #include "Components/PrimitiveComponent.h"
+#include "Components/BoxComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Engine/World.h"
 #include "Engine/Engine.h"
@@ -61,6 +62,9 @@ bool UQuadFootStepComponent::InitializeFootSteps(USkeletalMeshComponent* Skeleta
 	ActiveLegID = FocusedLegID = LastRequestedID = INDEX_NONE;
 	PendingLegID = DirectControlLegID = INDEX_NONE;
 	LastControlledLegID = 0;
+	NextSideLeg[0] = 3; NextSideLeg[1] = 0;
+	StickButtonsDown[0] = StickButtonsDown[1] = false;
+	HeldStickSide = INDEX_NONE;
 	ControlMode = PendingControlMode = EQuadLegControlMode::LeftStick;
 	bControlModeChangePending = bControlLandingRequested = bModeButtonDown = false;
 	for (bool& bDown : LegButtonsDown)
@@ -79,7 +83,15 @@ bool UQuadFootStepComponent::InitializeFootSteps(USkeletalMeshComponent* Skeleta
 		return false;
 	}
 
-	const FVector MeshUp = Mesh->GetUpVector();
+	    // Capture the placed body frame once, not when the control mode changes.
+    HeadingSource = GetOwner()->FindComponentByClass<UBoxComponent>();
+    if (!HeadingSource.IsValid()) HeadingSource = Mesh;
+    InitialHeading = HeadingSource->GetForwardVector();
+    InitialHeadingUp = HeadingSource->GetUpVector();
+    HeadingTurn = 0;
+    NextHeadingSlot[0] = 0; NextHeadingSlot[1] = 1;
+    ControllingSide = INDEX_NONE;
+    const FVector MeshUp = Mesh->GetUpVector();
 	const FName FootTips[] = {TEXT("foot_tip_lu"), TEXT("foot_tip_ld"), TEXT("foot_tip_rd"), TEXT("foot_tip_ru")};
 	const FTransform MeshTransform = Mesh->GetComponentTransform();
 	for (int32 Index = 0; Index < UE_ARRAY_COUNT(SoleOffsets); ++Index)
@@ -187,9 +199,10 @@ void UQuadFootStepComponent::CycleControlMode()
 		return;
 	}
 	const EQuadLegControlMode From = bControlModeChangePending ? PendingControlMode : ControlMode;
-	PendingControlMode = static_cast<EQuadLegControlMode>((static_cast<uint8>(From) + 1) % 3);
+	PendingControlMode = static_cast<EQuadLegControlMode>((static_cast<uint8>(From) + 1) % 6);
 	bControlModeChangePending = true;
 	PendingLegID = DirectControlLegID = INDEX_NONE;
+	HeldStickSide = INDEX_NONE;
 	bControlLandingRequested = true;
 }
 
@@ -258,6 +271,31 @@ void UQuadFootStepComponent::ProcessControlRequests()
 	}
 }
 
+int32 UQuadFootStepComponent::HeadingQuarter(float Degrees)
+{
+    const float Angle = FMath::UnwindDegrees(Degrees);
+    const int32 Turns = FMath::Abs(Angle) <= 45.0f ? 0 : FMath::CeilToInt((FMath::Abs(Angle) - 45.0f) / 90.0f);
+    return Angle < 0 ? -Turns : Turns;
+}
+
+int32 UQuadFootStepComponent::ResolveHeadingLeg(int32 LogicalSlot) const
+{
+    // Logical slots clockwise: left-front, right-front, right-rear, left-rear.
+    static const int32 PhysicalLegs[] = {3, 0, 1, 2};
+    return PhysicalLegs[(LogicalSlot + HeadingTurn % 4 + 4) % 4];
+}
+
+void UQuadFootStepComponent::UpdateHeadingMapping()
+{
+    if (!HeadingSource.IsValid()) return;
+    const FVector Current = FVector::VectorPlaneProject(HeadingSource->GetForwardVector(), InitialHeadingUp).GetSafeNormal();
+    if (Current.IsNearlyZero()) return;
+    const float Degrees = FMath::RadiansToDegrees(FMath::Atan2(
+        FVector::DotProduct(InitialHeadingUp, FVector::CrossProduct(InitialHeading, Current)),
+        FVector::DotProduct(InitialHeading, Current)));
+    HeadingTurn = HeadingQuarter(Degrees);
+}
+
 void UQuadFootStepComponent::PollControlInput()
 {
 	const APawn* Pawn = Cast<APawn>(GetOwner());
@@ -285,7 +323,50 @@ void UQuadFootStepComponent::PollControlInput()
 			LegButtonsDown[Index] = Buttons[Index];
 		}
 	}
-	if (bLocal && bShowControlMode && GEngine)
+	const bool bHeadingMode = ControlMode == EQuadLegControlMode::HeadingRelativeTriggers;
+    if (bHeadingMode) UpdateHeadingMapping();
+    const bool bTriggerMode = ControlMode == EQuadLegControlMode::AlternatingTriggers || bHeadingMode;
+	const bool StickDown[] = {
+        bLocal && (bTriggerMode ? Buttons[0] : PC->IsInputKeyDown(EKeys::Gamepad_LeftThumbstick)),
+        bLocal && (bTriggerMode ? Buttons[3] : PC->IsInputKeyDown(EKeys::Gamepad_RightThumbstick))
+    };
+    if (bLocal && (ControlMode == EQuadLegControlMode::AlternatingSticks || bTriggerMode) && !bControlModeChangePending)
+    {
+        for (int32 Side = 0; Side < 2; ++Side)
+        {
+            // Busy presses are ignored, not queued; require a fresh press after landing.
+            if (StickDown[Side] && !StickButtonsDown[Side] && HeldStickSide == INDEX_NONE
+                && Phase == EQuadFootPhase::Planted && !bControlLandingRequested)
+            {
+                const int32 Leg = bHeadingMode ? ResolveHeadingLeg(NextHeadingSlot[Side]) : NextSideLeg[Side];
+                if (!Interaction || Interaction->GetGripMode(Leg) == EQuadGripMode::None)
+                {
+                    HeldStickSide = Side;
+                    ControllingSide = Side;
+                    BeginFootSelection(Leg);
+                    if (bHeadingMode) NextHeadingSlot[Side] = Side == 0 ? (NextHeadingSlot[Side] == 0 ? 3 : 0) : (NextHeadingSlot[Side] == 1 ? 2 : 1);
+                    else NextSideLeg[Side] = Side == 0 ? (Leg == 3 ? 2 : 3) : (Leg == 0 ? 1 : 0);
+                }
+            }
+            if (!StickDown[Side] && StickButtonsDown[Side] && HeldStickSide == Side)
+            {
+                HeldStickSide = INDEX_NONE;
+                bControlLandingRequested = true;
+            }
+        }
+        // Keep the owner stick available to correct an invalid landing after release.
+        const int32 Side = HeldStickSide != INDEX_NONE ? HeldStickSide
+            : (Phase != EQuadFootPhase::Planted && ActiveLegID != INDEX_NONE ? (bHeadingMode ? ControllingSide : (ActiveLegID >= 2 ? 0 : 1)) : INDEX_NONE);
+        const FVector2D Input = Side == INDEX_NONE ? FVector2D::ZeroVector : FVector2D(
+            PC->GetInputAnalogKeyState(Side == 0 ? EKeys::Gamepad_LeftX : EKeys::Gamepad_RightX),
+            PC->GetInputAnalogKeyState(Side == 0 ? EKeys::Gamepad_LeftY : EKeys::Gamepad_RightY));
+        // Both sticks share horizontal direction; preserve the tested per-stick vertical convention.
+        const float VerticalDirection = Side == 1 ? -1.0f : 1.0f;
+        UpdateFootAimInput(FVector2D(Input.X, -Input.Y * VerticalDirection));
+    }
+    StickButtonsDown[0] = StickDown[0];
+    StickButtonsDown[1] = StickDown[1];
+    if (bLocal && bShowControlMode && GEngine)
 	{
 		GEngine->AddOnScreenDebugMessage(reinterpret_cast<uint64>(this), 0.1f, FColor::Cyan, GetControlModeLabel());
 	}
@@ -298,6 +379,9 @@ FString UQuadFootStepComponent::GetControlModeLabel() const
 		switch (Mode)
 		{
 		case EQuadLegControlMode::DirectButtons: return TEXT("4 buttons (hold / release)");
+		case EQuadLegControlMode::HeadingRelativeTriggers: return TEXT("Heading-relative LT/RT + sticks (mode 6)");
+		case EQuadLegControlMode::AlternatingTriggers: return TEXT("LT/RT hold + same-side stick aim; release plant; alternate front/back");
+		case EQuadLegControlMode::AlternatingSticks: return TEXT("L3/R3 hold + same stick aim; release plant; alternate front/back");
 		case EQuadLegControlMode::Sequential: return TEXT("RB clockwise / LB counterclockwise / RT plant");
 		default: return TEXT("Left stick / RB plant");
 		}
@@ -315,6 +399,11 @@ FString UQuadFootStepComponent::GetControlModeLabel() const
 }
 
 void UQuadFootStepComponent::SetFootAimInput(const FVector2D Input)
+{
+	if (ControlMode != EQuadLegControlMode::AlternatingSticks && ControlMode != EQuadLegControlMode::AlternatingTriggers && ControlMode != EQuadLegControlMode::HeadingRelativeTriggers) UpdateFootAimInput(Input);
+}
+
+void UQuadFootStepComponent::UpdateFootAimInput(const FVector2D Input)
 {
 	if (Interaction && Interaction->bDispatching)
 	{

@@ -12,7 +12,10 @@ enum class EQuadLegControlMode : uint8
 {
 	LeftStick,
 	DirectButtons,
-	Sequential
+	Sequential,
+	AlternatingSticks,
+	AlternatingTriggers,
+	HeadingRelativeTriggers
 };
 
 UENUM(BlueprintType)
@@ -102,6 +105,19 @@ private:
 	friend class FQuadLegControlsTest;
 
 	void PollControlInput();
+    static int32 HeadingQuarter(float Degrees);
+    int32 ResolveHeadingLeg(int32 LogicalSlot) const;
+    void UpdateHeadingMapping();
+    TWeakObjectPtr<USceneComponent> HeadingSource;
+    FVector InitialHeading = FVector::ForwardVector;
+    FVector InitialHeadingUp = FVector::UpVector;
+    int32 HeadingTurn = 0;
+    int32 NextHeadingSlot[2] = {0, 1};
+    int32 ControllingSide = INDEX_NONE;
+	void UpdateFootAimInput(FVector2D Input);
+	bool StickButtonsDown[2] = {};
+	int32 NextSideLeg[2] = {3, 0};
+	int32 HeldStickSide = INDEX_NONE;
 	void ProcessControlRequests();
 	void BeginFootSelection(int32 RequestedID);
 	void ConfirmFootPlacementInternal();

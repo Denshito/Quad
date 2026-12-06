@@ -95,23 +95,23 @@ void UQuadSelectedLegComponent::TickComponent(float DeltaTime, ELevelTick TickTy
 		return;
 	}
 	Lines->Flush();
-	const int32 Index = FootStep->GetActiveLegID();
-	if (Index < 0 || Index >= UE_ARRAY_COUNT(LegSockets))
-	{
-		return;
-	}
-
-	const FLegSockets& Sockets = LegSockets[Index];
-	if (!Mesh->DoesSocketExist(Sockets.Hip) || !Mesh->DoesSocketExist(Sockets.Knee) || !Mesh->DoesSocketExist(Sockets.Foot))
-	{
-		return;
-	}
-	const FVector Knee = Mesh->GetSocketLocation(Sockets.Knee);
-	const FVector Up = Mesh->GetUpVector();
-	TArray<FBatchedLine> Edges;
-	Edges.Reserve(24);
-	AddSegmentBox(Edges, Mesh->GetSocketLocation(Sockets.Hip), Knee, Up);
-	AddSegmentBox(Edges, Knee, Mesh->GetSocketLocation(Sockets.Foot), Up);
-	Lines->DrawLines(Edges);
-	Lines->UpdateBounds();
+    TArray<FBatchedLine> Edges;
+    Edges.Reserve(48);
+    for (int32 Index = 0; Index < UE_ARRAY_COUNT(LegSockets); ++Index)
+    {
+        FTransform Target; FVector Contact, Normal; float Weight; bool Selected;
+        FootStep->GetLegPose(Index, Target, Contact, Normal, Weight, Selected);
+        // Preserve existing highlighting outside mode 8.
+        if (FootStep->ControlMode != EQuadLegControlMode::DualDirectButtons)
+            Selected = Index == FootStep->GetActiveLegID();
+        if (!Selected) continue;
+        const FLegSockets& Sockets = LegSockets[Index];
+        if (!Mesh->DoesSocketExist(Sockets.Hip) || !Mesh->DoesSocketExist(Sockets.Knee) || !Mesh->DoesSocketExist(Sockets.Foot)) continue;
+        const FVector Knee = Mesh->GetSocketLocation(Sockets.Knee);
+        const FVector Up = Mesh->GetUpVector();
+        AddSegmentBox(Edges, Mesh->GetSocketLocation(Sockets.Hip), Knee, Up);
+        AddSegmentBox(Edges, Knee, Mesh->GetSocketLocation(Sockets.Foot), Up);
+    }
+    Lines->DrawLines(Edges);
+    Lines->UpdateBounds();
 }

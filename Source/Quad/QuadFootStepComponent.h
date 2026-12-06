@@ -15,7 +15,9 @@ enum class EQuadLegControlMode : uint8
 	Sequential,
 	AlternatingSticks,
 	AlternatingTriggers,
-	HeadingRelativeTriggers
+	HeadingRelativeTriggers,
+	DualStickSelect,
+	DualDirectButtons
 };
 
 UENUM(BlueprintType)
@@ -158,6 +160,7 @@ private:
 	FVector Heading = FVector::ForwardVector;
 	FTransform SwingPose;
 	FVector AimStartSole = FVector::ZeroVector;
+    FVector BodyFollowStartSole = FVector::ZeroVector;
 	double AimStartSurfaceHeight = 0.0;
 	FVector BodyPreparationOffset = FVector::ZeroVector;
 	FTransform PreparedBodyPose;
@@ -175,6 +178,53 @@ private:
 	FTransform LandingPose;
 	FVector LandingLocalPoint = FVector::ZeroVector;
 	FVector LandingLocalNormal = FVector::UpVector;
+
+
+ struct FIndependentSwing {
+	int32 ActiveLegID = INDEX_NONE;
+	int32 FocusedLegID = INDEX_NONE;
+	int32 LastRequestedID = INDEX_NONE;
+	FVector2D AimInput = FVector2D::ZeroVector;
+	FVector LiftNormal = FVector::UpVector;
+	FVector Heading = FVector::ForwardVector;
+	FTransform SwingPose;
+	FVector AimStartSole = FVector::ZeroVector;
+    FVector BodyFollowStartSole = FVector::ZeroVector;
+	double AimStartSurfaceHeight = 0.0;
+	FVector BodyPreparationOffset = FVector::ZeroVector;
+	FTransform PreparedBodyPose;
+	FVector BodyPreparationTarget = FVector::ZeroVector;
+	TArray<FVector> LiftRoute;
+	int32 RouteIndex = 1;
+	bool bFootAirborne = false;
+	bool bStepUpRoute = false;
+	bool bTriedStepUpCorrection = false;
+
+	bool ConfirmRequested = false;
+	bool LandingApproach = false;
+	bool AimBlocked = false;
+	FHitResult LandingSurface;
+	FTransform LandingPose;
+	FVector LandingLocalPoint = FVector::ZeroVector;
+	FVector LandingLocalNormal = FVector::UpVector;
+ EQuadFootPhase Phase = EQuadFootPhase::Planted;
+ bool CandidateValid = false;
+ FString LiftDiagnostic;
+ bool bControlLandingRequested = false;
+ };
+ FIndependentSwing OtherSwing;
+ bool bDualAdvancing = false;
+ bool DualTriggerDown[2] = {};
+ void SwapDualState();
+ void AdvanceSingleFoot(float DeltaSeconds, float LiftClearance, float MoveSpeed, float MinKneeBend, float MaxKneeBend);
+ void AdvanceDualFeet(float DeltaSeconds, float LiftClearance, float MoveSpeed, float MinKneeBend, float MaxKneeBend);
+ bool IsDualMode() const;
+ bool BuildMode8BodyTarget(const FTransform& Current, FTransform& Target) const;
+ mutable bool bMode8BodyCalibrated = false;
+ mutable FVector Mode8BodyOffset = FVector::ZeroVector;
+ void HandleDualButtonSide(int32 Side, FVector2D Input, bool FrontDown, bool RearDown);
+ int32 DualHeldSlot[2] = {INDEX_NONE, INDEX_NONE};
+ void HandleDualSide(int32 Side, FVector2D Input, bool bPlantPressed);
 
 	FVector GetAimVelocity(const FVector& Normal, float MoveSpeed) const;
 	void AdvanceGrips(float DeltaSeconds, float MoveSpeed, float MinBend, float MaxBend);

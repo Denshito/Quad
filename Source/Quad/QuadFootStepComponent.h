@@ -17,7 +17,8 @@ enum class EQuadLegControlMode : uint8
 	AlternatingTriggers,
 	HeadingRelativeTriggers,
 	DualStickSelect,
-	DualDirectButtons
+	DualDirectButtons,
+	DualDirectionalSticks
 };
 
 UENUM(BlueprintType)
@@ -103,6 +104,12 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Quad|Foot Step", meta=(ClampMin="1"))
 	float ProbeDistance = 60.0f;
 
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Quad|Foot Step", meta=(ClampMin="1"))
+	float TerrainProbeRise = 150.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Quad|Foot Step", meta=(ClampMin="1"))
+	float TerrainProbeDrop = 125.0f;
+
 private:
 	friend class FQuadLegControlsTest;
 
@@ -169,11 +176,13 @@ private:
 	int32 RouteIndex = 1;
 	bool bFootAirborne = false;
 	bool bStepUpRoute = false;
+	float StepUpClearance = 0.0f;
+	float RecoveryClearance = 0.0f;
+	float TerrainBodyHeight = 0.0f;
 	bool bTriedStepUpCorrection = false;
 
 	bool ConfirmRequested = false;
 	bool LandingApproach = false;
-	bool AimBlocked = false;
 	FHitResult LandingSurface;
 	FTransform LandingPose;
 	FVector LandingLocalPoint = FVector::ZeroVector;
@@ -198,11 +207,13 @@ private:
 	int32 RouteIndex = 1;
 	bool bFootAirborne = false;
 	bool bStepUpRoute = false;
+	float StepUpClearance = 0.0f;
+	float RecoveryClearance = 0.0f;
+	float TerrainBodyHeight = 0.0f;
 	bool bTriedStepUpCorrection = false;
 
 	bool ConfirmRequested = false;
 	bool LandingApproach = false;
-	bool AimBlocked = false;
 	FHitResult LandingSurface;
 	FTransform LandingPose;
 	FVector LandingLocalPoint = FVector::ZeroVector;
@@ -225,6 +236,9 @@ private:
  void HandleDualButtonSide(int32 Side, FVector2D Input, bool FrontDown, bool RearDown);
  int32 DualHeldSlot[2] = {INDEX_NONE, INDEX_NONE};
  void HandleDualSide(int32 Side, FVector2D Input, bool bPlantPressed);
+ int32 SelectDirectionalLeg(FVector2D Direction, int32 ExcludedLeg) const;
+ void HandleDirectionalSide(int32 Side, FVector2D Input, bool bPlantDown);
+ bool DirectionalSelectionArmed[2] = {};
 
 	FVector GetAimVelocity(const FVector& Normal, float MoveSpeed) const;
 	void AdvanceGrips(float DeltaSeconds, float MoveSpeed, float MinBend, float MaxBend);
@@ -233,15 +247,18 @@ private:
 	bool RefreshLandingSurface(const FLeg& Leg);
 	void AdvanceSubstep(float DeltaSeconds, float Clearance, float MoveSpeed, float MinKneeBend, float MaxKneeBend);
 	bool PlanInitialLift(const FLeg& Leg, float Clearance, float MinBend, float MaxBend);
+	bool FindRecoveryLift(const FLeg& Leg, const FTransform& BodyPose, float Clearance, float MinBend, float MaxBend);
 	bool FindLiftRoute(const FLeg& Leg, const FTransform& BodyPose, float Clearance, float MinBend, float MaxBend,
 		const FVector* StepUpGoal = nullptr);
 	bool CanTraverseSole(const FLeg& Leg, const FTransform& BodyPose, const FVector& From, const FVector& To,
-		float MinBend, float MaxBend, FString* Reason = nullptr) const;
+		float MinBend, float MaxBend, FString* Reason = nullptr, bool bRecoverReach = false,
+		float ReturnReachLimit = -1.0f) const;
 	bool CanPrepareBody(const FTransform& From, const FTransform& To, float MinBend, float MaxBend) const;
 	bool UpdateLandingCandidate(const FLeg& Leg, float MinBend, float MaxBend);
 	void FinishLift(float Clearance);
-	bool ProbeSurface(const FVector& PlanarPoint, const FVector& Normal, FHitResult& Hit) const;
-	bool IsReachable(const FLeg& Leg, const FTransform& BodyPose, const FVector& Location, float MinBend, float MaxBend) const;
+	bool ProbeSurface(const FVector& PlanarPoint, const FVector& Normal, FHitResult& Hit, bool bTerrain = false) const;
+	bool IsReachable(const FLeg& Leg, const FTransform& BodyPose, const FVector& Location, float MinBend,
+		float MaxBend, float* Violation = nullptr) const;
 	bool CanMoveSole(const FVector& From, const FVector& To, const FVector& Normal,
 		const AActor* IgnoredActor = nullptr) const;
 	FTransform MakeContactPose(const FLeg& Leg, const FVector& Contact, const FVector& Normal) const;

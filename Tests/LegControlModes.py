@@ -154,7 +154,7 @@ def tick(dt):
         advance()
         check('mode_waits_for_landing', mode() == u.QuadLegControlMode.SEQUENTIAL and step.get_editor_property('control_mode_change_pending'))
         advance(100)
-        check('mode_switch_completes_after_landing', mode() == u.QuadLegControlMode.LEFT_STICK and step.get_active_leg_id() == -1)
+        check('mode_switch_completes_after_landing', mode() == u.QuadLegControlMode.ALTERNATING_STICKS and step.get_active_leg_id() == -1)
 
         # Pads leave a real gap. Release over the gap, then steer back to a pad.
         setup(1, pads=True)

@@ -22,6 +22,7 @@ namespace
 		{-5.33, -3.52, -22.77}, {-4.14, 4.70, -21.23}
 	};
 	constexpr float SoleSweepRadius = 6.0f;
+	constexpr float MinimumStepClearance = 8.0f;
 	constexpr float MinHeadingSpeed = 5.0f;
 	constexpr float VerticalSpeed = 210.0f;
 	constexpr float BodyPreparationSpeed = 90.0f;
@@ -44,6 +45,29 @@ namespace
 		const int32 Angles[] = {0, 45, -45, 90, -90, 135, -135, 180};
 		return Inward.RotateAngleAxis(Angles[Index], Normal);
 	}
+
+	FVector FitTerrainUp(const TArray<FVector>& Points, const FVector& NormalHint)
+	{
+		FVector Center = FVector::ZeroVector;
+		for (const FVector& Point : Points) Center += Point / Points.Num();
+		FVector U, V;
+		NormalHint.FindBestAxisVectors(U, V);
+		double XX = 0, XY = 0, YY = 0, XZ = 0, YZ = 0;
+		for (const FVector& Point : Points)
+		{
+			const FVector Offset = Point - Center;
+			const double X = FVector::DotProduct(Offset, U);
+			const double Y = FVector::DotProduct(Offset, V);
+			const double Z = FVector::DotProduct(Offset, NormalHint);
+			XX += X*X; XY += X*Y; YY += Y*Y; XZ += X*Z; YZ += Y*Z;
+		}
+		const double Determinant = XX*YY - XY*XY;
+		if (Determinant <= UE_DOUBLE_SMALL_NUMBER * FMath::Max(1.0, XX*YY)) return NormalHint;
+		// Fit z = ax + by + c: parallel step surfaces still contribute pitch/roll.
+		const double A = (XZ*YY - YZ*XY) / Determinant;
+		const double B = (YZ*XX - XZ*XY) / Determinant;
+		return (NormalHint - U*A - V*B).GetSafeNormal();
+	}
 }
 
 bool UQuadFootStepComponent::InitializeFootSteps(USkeletalMeshComponent* SkeletalMesh)
@@ -63,6 +87,7 @@ bool UQuadFootStepComponent::InitializeFootSteps(USkeletalMeshComponent* Skeleta
     OtherSwing = FIndependentSwing();
     DualTriggerDown[0] = DualTriggerDown[1] = false;
     DualHeldSlot[0] = DualHeldSlot[1] = INDEX_NONE;
+    DirectionalSelectionArmed[0] = DirectionalSelectionArmed[1] = false;
 	ActiveLegID = FocusedLegID = LastRequestedID = INDEX_NONE;
 	PendingLegID = DirectControlLegID = INDEX_NONE;
 	LastControlledLegID = 0;
@@ -78,6 +103,8 @@ bool UQuadFootStepComponent::InitializeFootSteps(USkeletalMeshComponent* Skeleta
 	Phase = EQuadFootPhase::Planted;
 	AimInput = FVector2D::ZeroVector;
 	ConfirmRequested = CandidateValid = false;
+	RecoveryClearance = StepUpClearance = 0.0f;
+	TerrainBodyHeight = 0.0f;
 	bFootAirborne = false;
 	LiftRoute.Reset();
 	BodyPreparationOffset = FVector::ZeroVector;
@@ -147,6 +174,20 @@ bool UQuadFootStepComponent::InitializeFootSteps(USkeletalMeshComponent* Skeleta
 	{
 		Interaction->ResetFeet(Legs.Num());
 	}
+    // Calibrate against the reference stance, not already uneven probed contacts.
+    TArray<FVector> RestPoints, RestNormals, RestNominal;
+    for (const FLeg& Leg : Legs)
+    {
+        RestPoints.Add(MeshTransform.TransformPosition(Leg.NominalContact));
+        RestNormals.Add(MeshUp);
+        RestNominal.Add(Leg.NominalContact);
+    }
+    const FQuadBodyPose Reference = UQuadIKMathLibrary::ComputeSupportBodyPose(RestPoints, RestNormals, {}, RestNominal, MeshUp);
+    if (Reference.bValid)
+    {
+        Mode8BodyOffset = Reference.Transform.GetRotation().UnrotateVector(MeshTransform.GetLocation() - Reference.Transform.GetLocation());
+        bMode8BodyCalibrated = true;
+    }
 	return true;
 }
 
@@ -192,7 +233,9 @@ void UQuadFootStepComponent::BeginFootSelection(const int32 RequestedID)
 	Heading = (Leg.Planted.GetRotation() * Leg.FootToContact.Inverse()).GetForwardVector();
 	AimInput = FVector2D::ZeroVector;
 	ConfirmRequested = CandidateValid = false;
-	LandingApproach = AimBlocked = false;
+	LandingApproach = false;
+	RecoveryClearance = StepUpClearance = 0.0f;
+	TerrainBodyHeight = 0.0f;
 	bFootAirborne = bStepUpRoute = bTriedStepUpCorrection = false;
 	BodyPreparationOffset = FVector::ZeroVector;
 	LiftRoute.Reset();
@@ -207,7 +250,7 @@ void UQuadFootStepComponent::CycleControlMode()
 		return;
 	}
 	const EQuadLegControlMode From = bControlModeChangePending ? PendingControlMode : ControlMode;
-	PendingControlMode = static_cast<EQuadLegControlMode>((static_cast<uint8>(From) + 1) % 8);
+	PendingControlMode = static_cast<EQuadLegControlMode>((static_cast<uint8>(From) + 1) % 9);
 	bControlModeChangePending = true;
 	PendingLegID = DirectControlLegID = INDEX_NONE;
 	HeldStickSide = INDEX_NONE;
@@ -266,8 +309,9 @@ void UQuadFootStepComponent::ProcessControlRequests()
 	}
 	if (bControlModeChangePending)
 	{
+		if (IsDualMode() && OtherSwing.Phase != EQuadFootPhase::Planted) return;
 		ControlMode = PendingControlMode;
-        bMode8BodyCalibrated = false;
+        DirectionalSelectionArmed[0] = DirectionalSelectionArmed[1] = false;
 		bControlModeChangePending = false;
 		LastRequestedID = INDEX_NONE;
 		AimInput = FVector2D::ZeroVector;
@@ -388,6 +432,7 @@ FString UQuadFootStepComponent::GetControlModeLabel() const
 		switch (Mode)
 		{
 		case EQuadLegControlMode::DirectButtons: return TEXT("4 buttons (hold / release)");
+		case EQuadLegControlMode::DualDirectionalSticks: return TEXT("Mode 9: both sticks select + aim all feet; LB/RB plant; center to reselect");
 		case EQuadLegControlMode::DualDirectButtons: return TEXT("Mode 8: LB/LT left front/rear, RB/RT right front/rear; hold aim, release plant");
 		case EQuadLegControlMode::DualStickSelect: return TEXT("Mode 7: sticks up/down select + aim; LT/RT plant; dual feet");
 		case EQuadLegControlMode::HeadingRelativeTriggers: return TEXT("Heading-relative LT/RT + sticks (mode 6)");
@@ -406,6 +451,17 @@ FString UQuadFootStepComponent::GetControlModeLabel() const
 	{
 		Label += TEXT(" | Waiting to land (right stick: adjust)");
 	}
+    if (ControlMode == EQuadLegControlMode::DualDirectionalSticks)
+    {
+        const auto SideLabel = [](EQuadFootPhase State, int32 Leg, bool Landing, bool Armed)
+        {
+            if (State == EQuadFootPhase::Planted) return FString(Armed ? TEXT("ready") : TEXT("center stick"));
+            return FString::Printf(TEXT("leg %d%s"), Leg, Landing ? TEXT(" (landing / adjust)") : TEXT(""));
+        };
+        Label += FString::Printf(TEXT(" | L: %s | R: %s"),
+            *SideLabel(Phase, ActiveLegID, bControlLandingRequested, DirectionalSelectionArmed[0]),
+            *SideLabel(OtherSwing.Phase, OtherSwing.ActiveLegID, OtherSwing.bControlLandingRequested, DirectionalSelectionArmed[1]));
+    }
 	return Label;
 }
 
@@ -420,10 +476,11 @@ void UQuadFootStepComponent::UpdateFootAimInput(const FVector2D Input)
 	{
 		return;
 	}
+	const FVector2D PreviousInput = AimInput;
 	const bool bWasCentered = AimInput.IsNearlyZero();
 	// Keep the vertical control convention of the original foot-aim Blueprint.
 	AimInput = UQuadIKMathLibrary::ApplyRadialDeadZone(FVector2D(Input.X, -Input.Y));
-	if (AimInput.IsNearlyZero())
+	if (AimInput.IsNearlyZero() || FVector2D::DotProduct(AimInput.GetSafeNormal(), PreviousInput.GetSafeNormal()) < 0.5)
 	{
 		bTriedStepUpCorrection = false;
 	}
@@ -479,7 +536,9 @@ void UQuadFootStepComponent::BeginGripRecovery(const int32 LegID)
 	AimStartSole = SwingPose.TransformPosition(Leg.LocalSole);
 	AimStartSurfaceHeight = 0.0;
 	BodyPreparationOffset = FVector::ZeroVector;
-	ConfirmRequested = CandidateValid = AimBlocked = false;
+	ConfirmRequested = CandidateValid = false;
+	RecoveryClearance = StepUpClearance = 0.0f;
+	TerrainBodyHeight = 0.0f;
 	bFootAirborne = true;
 	Phase = EQuadFootPhase::Aiming;
 }
@@ -629,23 +688,47 @@ void UQuadFootStepComponent::ConfirmFootPlacementInternal()
 	ConfirmRequested = Phase == EQuadFootPhase::Aiming || Phase == EQuadFootPhase::Returning;
 }
 
-bool UQuadFootStepComponent::ProbeSurface(const FVector& Point, const FVector& Normal, FHitResult& Hit) const
+bool UQuadFootStepComponent::ProbeSurface(const FVector& Point, const FVector& Normal, FHitResult& Hit, bool bTerrain) const
 {
 	const FCollisionQueryParams Query(SCENE_QUERY_STAT(QuadFootProbe), false, GetOwner());
 	return GetWorld()->LineTraceSingleByChannel(Hit,
-		Point + Normal * ProbeDistance, Point - Normal * ProbeDistance, ECC_Visibility, Query)
+		Point + Normal * (bTerrain ? TerrainProbeRise : ProbeDistance),
+		Point - Normal * (bTerrain ? TerrainProbeDrop : ProbeDistance), ECC_Visibility, Query)
 		&& !Hit.bStartPenetrating && FVector::DotProduct(Hit.ImpactNormal, Normal) >= 0.573576;
 }
 
 bool UQuadFootStepComponent::IsReachable(const FLeg& Leg, const FTransform& BodyPose, const FVector& Location,
-	const float MinBend, const float MaxBend) const
+	const float MinBend, const float MaxBend, float* Violation) const
 {
 	const FVector Up = BodyPose.GetRotation().GetUpVector();
 	const FVector Radial = BodyPose.TransformVectorNoScale(Leg.RadialLocal);
 	const FTransform HipFrame(ContactFrame(Radial, Up), BodyPose.TransformPosition(Leg.HipLocal));
 	float KneeBend, HipYaw, HipPitch;
-	return UQuadIKMathLibrary::ValidateTwoBoneReach(HipFrame, Location, Leg.UpperLength, Leg.LowerLength,
+	const bool bReachable = UQuadIKMathLibrary::ValidateTwoBoneReach(HipFrame, Location, Leg.UpperLength, Leg.LowerLength,
 		MinBend, MaxBend, -75.0f, 75.0f, -80.0f, 80.0f, KneeBend, HipYaw, HipPitch);
+	if (Violation)
+	{
+		*Violation = 0.0f;
+		if (!bReachable)
+		{
+			const FVector Offset = Location - HipFrame.GetLocation();
+			const double Distance = Offset.Length();
+			const double MinDistance = FMath::Max(0.01, static_cast<double>(FMath::Abs(Leg.UpperLength - Leg.LowerLength)));
+			const double MaxDistance = Leg.UpperLength + Leg.LowerLength;
+			if (Distance < MinDistance || Distance > MaxDistance - 0.01)
+			{
+				const double ClampedDistance = FMath::Clamp(Distance, MinDistance + 0.01, MaxDistance - 0.01);
+				const FVector Direction = Distance > UE_SMALL_NUMBER ? Offset / Distance : HipFrame.GetRotation().GetForwardVector();
+				UQuadIKMathLibrary::ValidateTwoBoneReach(HipFrame, HipFrame.GetLocation() + Direction * ClampedDistance,
+					Leg.UpperLength, Leg.LowerLength, MinBend, MaxBend, -75.0f, 75.0f, -80.0f, 80.0f,
+					KneeBend, HipYaw, HipPitch);
+			}
+			*Violation = FMath::Max3(MinDistance - Distance, Distance - MaxDistance, 0.0)
+				+ FMath::Max3(FMath::Min(MinBend, MaxBend) - KneeBend, KneeBend - FMath::Max(MinBend, MaxBend), 0.0f)
+				+ FMath::Max(FMath::Abs(HipYaw) - 75.0f, 0.0f) + FMath::Max(FMath::Abs(HipPitch) - 80.0f, 0.0f);
+		}
+	}
+	return bReachable;
 }
 
 bool UQuadFootStepComponent::CanMoveSole(const FVector& From, const FVector& To, const FVector& Normal,
@@ -670,11 +753,17 @@ FTransform UQuadFootStepComponent::MakeContactPose(const FLeg& Leg, const FVecto
 }
 
 bool UQuadFootStepComponent::CanTraverseSole(const FLeg& Leg, const FTransform& BodyPose, const FVector& From,
-	const FVector& To, const float MinBend, const float MaxBend, FString* Reason) const
+	const FVector& To, const float MinBend, const float MaxBend, FString* Reason, const bool bRecoverReach,
+	const float ReturnReachLimit) const
 {
 	const FVector SoleOffset = SwingPose.TransformVector(Leg.LocalSole);
 	const int32 Samples = FMath::Max(1, FMath::CeilToInt(FVector::Dist(From, To) / PathSampleSpacing));
-	if (!IsReachable(Leg, BodyPose, To - SoleOffset, MinBend, MaxBend))
+	float ReachLimit = ReturnReachLimit;
+	if (bRecoverReach)
+	{
+		IsReachable(Leg, BodyPose, From - SoleOffset, MinBend, MaxBend, &ReachLimit);
+	}
+	if (ReachLimit <= 0.0f && !IsReachable(Leg, BodyPose, To - SoleOffset, MinBend, MaxBend))
 	{
 		if (Reason)
 		{
@@ -686,13 +775,19 @@ bool UQuadFootStepComponent::CanTraverseSole(const FLeg& Leg, const FTransform& 
 	for (int32 Sample = 1; Sample <= Samples; ++Sample)
 	{
 		const FVector Point = FMath::Lerp(From, To, static_cast<double>(Sample) / Samples);
-		if (!IsReachable(Leg, BodyPose, Point - SoleOffset, MinBend, MaxBend))
+		float Violation = 0.0f;
+		if (!IsReachable(Leg, BodyPose, Point - SoleOffset, MinBend, MaxBend, ReachLimit > 0.0f ? &Violation : nullptr)
+			&& (ReachLimit <= 0.0f || Violation > ReachLimit + 0.001f))
 		{
 			if (Reason)
 			{
 				*Reason = TEXT("Joint reach along path");
 			}
 			return false;
+		}
+		if (bRecoverReach && ReachLimit > 0.0f)
+		{
+			ReachLimit = FMath::Min(ReachLimit, Violation);
 		}
 		if (!CanMoveSole(Previous, Point, LiftNormal))
 		{
@@ -826,15 +921,16 @@ bool UQuadFootStepComponent::PlanInitialLift(const FLeg& Leg, const float Cleara
 	const FTransform BodyPose = Mesh->GetComponentTransform();
 	RouteIndex = 1;
 	bStepUpRoute = false;
+	RecoveryClearance = 0.0f;
 	if (FindLiftRoute(Leg, BodyPose, Clearance, MinBend, MaxBend))
 	{
 		return true;
 	}
 
-	// Do not reposition the whole body while the other side is swinging.
-    if (IsDualMode() && OtherSwing.Phase != EQuadFootPhase::Planted) return false;
 	const FVector Inward = ContactFrame(BodyPose.TransformPosition(Leg.HipLocal) - Leg.Contact, LiftNormal).GetForwardVector();
-	for (int32 Distance = 5; Distance <= 15; Distance += 5)
+	// A swinging second leg forbids torso preparation, but foot-only recovery is still safe.
+	const bool bCanPrepareBody = !IsDualMode() || OtherSwing.Phase == EQuadFootPhase::Planted;
+	for (int32 Distance = 5; bCanPrepareBody && Distance <= 15; Distance += 5)
 	{
 		for (int32 Direction = 0; Direction < 8; ++Direction)
 		{
@@ -852,7 +948,61 @@ bool UQuadFootStepComponent::PlanInitialLift(const FLeg& Leg, const float Cleara
 			}
 		}
 	}
-	LiftDiagnostic += TEXT("; no safe route at full clearance");
+	if (FindRecoveryLift(Leg, BodyPose, Clearance, MinBend, MaxBend))
+	{
+		return true;
+	}
+	LiftDiagnostic += TEXT("; no safe lift or recovery route");
+	return false;
+}
+
+bool UQuadFootStepComponent::FindRecoveryLift(const FLeg& Leg, const FTransform& BodyPose, const float Clearance,
+	const float MinBend, const float MaxBend)
+{
+	const FVector SoleOffset = SwingPose.TransformVector(Leg.LocalSole);
+	const FVector Start = SwingPose.GetLocation() + SoleOffset;
+	const FVector TowardRest = FVector::VectorPlaneProject(BodyPose.TransformPosition(Leg.NominalContact) - Start, LiftNormal);
+	const FVector Radial = ContactFrame(BodyPose.TransformVectorNoScale(Leg.RadialLocal), LiftNormal).GetForwardVector();
+	// Prefer the reference stance, then search around it for an unobstructed recovery point.
+	const FVector Rest = Start + TowardRest.GetClampedToMaxSize(160.0);
+	for (const float GoalClearance : {Clearance, FMath::Min(Clearance, 15.0f), FMath::Min(Clearance, MinimumStepClearance)})
+	{
+		for (int32 Ring = 0; Ring <= 4; ++Ring)
+		{
+			for (int32 Direction = 0; Direction < (Ring == 0 ? 1 : 8); ++Direction)
+			{
+				const FVector Backup = Rest + SearchDirection(Radial, LiftNormal, Direction) * (Ring * 15.0);
+				const FVector Plane = Leg.Contact + FVector::VectorPlaneProject(Backup - Leg.Contact, LiftNormal);
+				FHitResult Surface;
+				if (!ProbeSurface(Plane, LiftNormal, Surface, true))
+				{
+					continue;
+				}
+				const FVector Goal = Surface.ImpactPoint + LiftNormal * GoalClearance;
+				if (!IsReachable(Leg, BodyPose, Goal - SoleOffset, MinBend, MaxBend))
+				{
+					continue;
+				}
+				if (CanTraverseSole(Leg, BodyPose, Start, Goal, MinBend, MaxBend, nullptr, true))
+				{
+					LiftRoute = {Start, Goal};
+				}
+				else
+				{
+					const FVector Low = Backup + LiftNormal;
+					if (!CanTraverseSole(Leg, BodyPose, Start, Low, MinBend, MaxBend, nullptr, true)
+						|| !CanTraverseSole(Leg, BodyPose, Low, Goal, MinBend, MaxBend, nullptr, true))
+					{
+						continue;
+					}
+					LiftRoute = {Start, Low, Goal};
+				}
+				RecoveryClearance = GoalClearance;
+				LiftDiagnostic += FString::Printf(TEXT("; recovery toward reference stance, %.0f cm clearance"), GoalClearance);
+				return true;
+			}
+		}
+	}
 	return false;
 }
 
@@ -860,15 +1010,17 @@ bool UQuadFootStepComponent::UpdateLandingCandidate(const FLeg& Leg, const float
 {
 	const FVector Sole = SwingPose.TransformPosition(Leg.LocalSole);
 	const FVector Plane = Leg.Contact + FVector::VectorPlaneProject(Sole - Leg.Contact, LiftNormal);
-	if (!ProbeSurface(Plane, LiftNormal, LandingSurface))
+	if (!ProbeSurface(Plane, LiftNormal, LandingSurface, true))
 	{
 		return false;
 	}
 	const FVector& Contact = LandingSurface.ImpactPoint;
 	const FVector& Normal = LandingSurface.ImpactNormal;
 	LandingPose = MakeContactPose(Leg, Contact, Normal);
-	const FVector Approach = Contact + Normal * FMath::Max(0.0, FVector::DotProduct(Sole - Contact, Normal));
-	return IsReachable(Leg, Mesh->GetComponentTransform(), LandingPose.GetLocation(), MinBend, MaxBend)
+	const double Height = FVector::DotProduct(Sole - Contact, Normal);
+	const FVector Approach = Contact + Normal * Height;
+	return Height >= -0.1
+		&& IsReachable(Leg, Mesh->GetComponentTransform(), LandingPose.GetLocation(), MinBend, MaxBend)
 		&& CanMoveSole(Sole, Approach, Normal) && CanMoveSole(Approach, Contact, Normal);
 }
 
@@ -913,7 +1065,7 @@ void UQuadFootStepComponent::FinishLift(const float Clearance)
 	const FVector Sole = SwingPose.TransformPosition(Leg.LocalSole);
 	FHitResult Surface;
 	const FVector Plane = Leg.Contact + FVector::VectorPlaneProject(Sole - Leg.Contact, LiftNormal);
-	const double FinalClearance = ProbeSurface(Plane, LiftNormal, Surface)
+	const double FinalClearance = ProbeSurface(Plane, LiftNormal, Surface, bStepUpRoute || RecoveryClearance > 0.0f)
 		? FVector::DotProduct(Sole - Surface.ImpactPoint, LiftNormal) : 0.0;
 	if (FinalClearance < Clearance - 0.1)
 	{
@@ -934,7 +1086,6 @@ void UQuadFootStepComponent::FinishLift(const float Clearance)
 	LiftDiagnostic += FString::Printf(TEXT("clearance %.1f / %.1f cm"), FinalClearance, Clearance);
 	UE_LOG(LogQuadFootStep, Verbose, TEXT("%s leg %d: %s"), *GetOwner()->GetName(), ActiveLegID, *LiftDiagnostic);
 	LiftRoute.Reset();
-	AimBlocked = false;
 	Phase = EQuadFootPhase::Aiming;
 }
 
@@ -960,7 +1111,9 @@ void UQuadFootStepComponent::SwapDualState()
     Swap(bTriedStepUpCorrection, OtherSwing.bTriedStepUpCorrection);
     Swap(ConfirmRequested, OtherSwing.ConfirmRequested);
     Swap(LandingApproach, OtherSwing.LandingApproach);
-    Swap(AimBlocked, OtherSwing.AimBlocked);
+    Swap(StepUpClearance, OtherSwing.StepUpClearance);
+    Swap(RecoveryClearance, OtherSwing.RecoveryClearance);
+    Swap(TerrainBodyHeight, OtherSwing.TerrainBodyHeight);
     Swap(LandingSurface, OtherSwing.LandingSurface);
     Swap(LandingPose, OtherSwing.LandingPose);
     Swap(LandingLocalPoint, OtherSwing.LandingLocalPoint);
@@ -973,7 +1126,49 @@ void UQuadFootStepComponent::SwapDualState()
 
 bool UQuadFootStepComponent::IsDualMode() const
 {
-    return ControlMode == EQuadLegControlMode::DualStickSelect || ControlMode == EQuadLegControlMode::DualDirectButtons;
+    return ControlMode == EQuadLegControlMode::DualStickSelect || ControlMode == EQuadLegControlMode::DualDirectButtons
+        || ControlMode == EQuadLegControlMode::DualDirectionalSticks;
+}
+
+int32 UQuadFootStepComponent::SelectDirectionalLeg(FVector2D Direction, int32 ExcludedLeg) const
+{
+    if (Direction.IsNearlyZero()) return INDEX_NONE;
+    // Clockwise from upper-left. Half-open sectors assign boundary ties clockwise.
+    const double Angle = FMath::Fmod(135.0 - FMath::RadiansToDegrees(FMath::Atan2(Direction.Y, Direction.X)) + 360.0, 360.0);
+    constexpr double BoundaryTolerance = 1.e-8; // Keep exact diagonal/axis ties stable after atan2.
+    int32 Slot = FMath::FloorToInt((Angle + 45.0 + BoundaryTolerance) / 90.0) % 4;
+    // Match mode 8's corrected upper-left/upper-right/lower-right/lower-left slots.
+    if (ResolveHeadingLeg(3 - Slot) == ExcludedLeg)
+    {
+        const double Offset = FMath::UnwindDegrees(Angle - Slot * 90.0);
+        Slot = (Slot + (Offset >= -BoundaryTolerance ? 1 : 3)) % 4;
+    }
+    return ResolveHeadingLeg(3 - Slot);
+}
+
+void UQuadFootStepComponent::HandleDirectionalSide(int32 Side, FVector2D Input, bool bPlantDown)
+{
+    if (Phase == EQuadFootPhase::Planted)
+    {
+        ActiveLegID = INDEX_NONE;
+        bControlLandingRequested = false;
+        AimInput = FVector2D::ZeroVector;
+        if (bPlantDown || bControlModeChangePending) return;
+        if (UQuadIKMathLibrary::ApplyRadialDeadZone(Input).IsNearlyZero())
+        {
+            DirectionalSelectionArmed[Side] = true;
+            return;
+        }
+        if (!DirectionalSelectionArmed[Side] || Input.SizeSquared() < FMath::Square(0.35f)) return;
+        DirectionalSelectionArmed[Side] = false;
+        const int32 Excluded = OtherSwing.Phase != EQuadFootPhase::Planted ? OtherSwing.ActiveLegID : INDEX_NONE;
+        const int32 Leg = SelectDirectionalLeg(FVector2D(Input.X, Side == 0 ? Input.Y : -Input.Y), Excluded);
+        if (!Legs.IsValidIndex(Leg) || (Interaction &&
+            (Interaction->GetGripMode(Leg) != EQuadGripMode::None || Interaction->Feet[Leg].bNeedsLanding))) return;
+        BeginFootSelection(Leg);
+    }
+    UpdateFootAimInput(FVector2D(Input.X, Side == 0 ? -Input.Y : Input.Y));
+    if (bPlantDown || bControlModeChangePending) bControlLandingRequested = true;
 }
 
 void UQuadFootStepComponent::HandleDualButtonSide(int32 Side, FVector2D Input, bool FrontDown, bool RearDown)
@@ -1026,18 +1221,33 @@ void UQuadFootStepComponent::AdvanceDualFeet(float DeltaSeconds, float LiftClear
     const bool ModeDown = PC->IsInputKeyDown(EKeys::Tab) || PC->IsInputKeyDown(EKeys::Gamepad_DPad_Up);
     if (ModeDown && !bModeButtonDown) CycleControlMode();
     bModeButtonDown = ModeDown;
+    const bool bDirectional = ControlMode == EQuadLegControlMode::DualDirectionalSticks;
+    const FVector2D Inputs[] = {
+        {PC->GetInputAnalogKeyState(EKeys::Gamepad_LeftX), PC->GetInputAnalogKeyState(EKeys::Gamepad_LeftY)},
+        {PC->GetInputAnalogKeyState(EKeys::Gamepad_RightX), PC->GetInputAnalogKeyState(EKeys::Gamepad_RightY)}
+    };
     bDualAdvancing = true;
     AdvanceGrips(FMath::Clamp(DeltaSeconds, 0.0f, 0.05f), MoveSpeed, MinKneeBend, MaxKneeBend);
+    if (bDirectional)
+    {
+        // Reserve both choices before advancing either foot; right wins simultaneous selection.
+        SwapDualState();
+        HandleDirectionalSide(1, Inputs[1], PC->IsInputKeyDown(EKeys::Gamepad_RightShoulder));
+        SwapDualState();
+        HandleDirectionalSide(0, Inputs[0], PC->IsInputKeyDown(EKeys::Gamepad_LeftShoulder));
+    }
     for (int32 Side = 0; Side < 2; ++Side)
     {
         if (Side == 1) SwapDualState();
-        const FVector2D Input(PC->GetInputAnalogKeyState(Side == 0 ? EKeys::Gamepad_LeftX : EKeys::Gamepad_RightX),
-            PC->GetInputAnalogKeyState(Side == 0 ? EKeys::Gamepad_LeftY : EKeys::Gamepad_RightY));
+        const FVector2D Input = Inputs[Side];
         const bool Down = PC->GetInputAnalogKeyState(Side == 0 ? EKeys::Gamepad_LeftTriggerAxis : EKeys::Gamepad_RightTriggerAxis)
             >= FMath::Clamp(TriggerPressThreshold, 0.01f, 1.0f);
-                if (ControlMode == EQuadLegControlMode::DualDirectButtons)
-            HandleDualButtonSide(Side, Input, PC->IsInputKeyDown(Side == 0 ? EKeys::Gamepad_LeftShoulder : EKeys::Gamepad_RightShoulder), Down);
-        else HandleDualSide(Side, Input, Down && !DualTriggerDown[Side]);
+        if (!bDirectional)
+        {
+            if (ControlMode == EQuadLegControlMode::DualDirectButtons)
+                HandleDualButtonSide(Side, Input, PC->IsInputKeyDown(Side == 0 ? EKeys::Gamepad_LeftShoulder : EKeys::Gamepad_RightShoulder), Down);
+            else HandleDualSide(Side, Input, Down && !DualTriggerDown[Side]);
+        }
         DualTriggerDown[Side] = Down;
         AdvanceSingleFoot(DeltaSeconds, LiftClearance, MoveSpeed, MinKneeBend, MaxKneeBend);
         if (Side == 1) SwapDualState();
@@ -1161,14 +1371,21 @@ void UQuadFootStepComponent::AdvanceSubstep(const float DeltaSeconds, const floa
 		if (Phase == EQuadFootPhase::Raising && bStepUpRoute && AimInput.IsNearlyZero())
 		{
 			LiftRoute.Reset();
-			AimBlocked = false;
 			Phase = EQuadFootPhase::Aiming;
 			return;
 		}
 
 		const FVector Goal = LiftRoute[RouteIndex];
 		const FVector Next = FMath::VInterpConstantTo(CurrentSole, Goal, DeltaSeconds, VerticalSpeed);
-		if (!CanTraverseSole(Leg, BodyPose, CurrentSole, Next, MinKneeBend, MaxKneeBend))
+		const bool bRecoveryRoute = RecoveryClearance > 0.0f && !bStepUpRoute;
+		float ReturnReachLimit = -1.0f;
+		if (bRecoveryRoute && Phase == EQuadFootPhase::Returning)
+		{
+			IsReachable(Leg, BodyPose, LiftRoute[0] - SwingPose.TransformVector(Leg.LocalSole),
+				MinKneeBend, MaxKneeBend, &ReturnReachLimit);
+		}
+		if (!CanTraverseSole(Leg, BodyPose, CurrentSole, Next, MinKneeBend, MaxKneeBend, nullptr,
+			bRecoveryRoute && Phase == EQuadFootPhase::Raising, ReturnReachLimit))
 		{
 			if (Phase == EQuadFootPhase::Raising)
 			{
@@ -1213,7 +1430,7 @@ void UQuadFootStepComponent::AdvanceSubstep(const float DeltaSeconds, const floa
 		}
 		if (Phase == EQuadFootPhase::Raising && ++RouteIndex == LiftRoute.Num())
 		{
-			FinishLift(Clearance);
+			FinishLift(bStepUpRoute ? StepUpClearance : RecoveryClearance > 0.0f ? RecoveryClearance : Clearance);
 		}
 		else if (Phase == EQuadFootPhase::Returning && --RouteIndex < 0)
 		{
@@ -1224,7 +1441,6 @@ void UQuadFootStepComponent::AdvanceSubstep(const float DeltaSeconds, const floa
 			if (!bFootAirborne)
 			{
 				SwingPose = Leg.Planted;
-    BodyFollowStartSole = SwingPose.TransformPosition(Leg.LocalSole);
 				BodyPreparationOffset = FVector::ZeroVector;
 				if (Interaction && Leg.LastConfirmedHit.GetComponent() && !Interaction->Feet[ActiveLegID].bContact)
 				{
@@ -1237,70 +1453,97 @@ void UQuadFootStepComponent::AdvanceSubstep(const float DeltaSeconds, const floa
 
 	if (Phase == EQuadFootPhase::Aiming)
 	{
+		const float AimClearance = RecoveryClearance > 0.0f ? RecoveryClearance : Clearance;
 		const FVector OnStartPlane = Leg.Contact + FVector::VectorPlaneProject(CurrentSole - Leg.Contact, LiftNormal);
 		const FVector Velocity = GetAimVelocity(LiftNormal, MoveSpeed);
+		bool bAimBlocked = false;
 		if (!Velocity.IsNearlyZero())
 		{
-			AimBlocked = true;
 			const FVector Delta = Velocity * DeltaSeconds;
 			const FVector NextPlane = OnStartPlane + Delta;
-			FHitResult NextSurface;
-			if (ProbeSurface(NextPlane, LiftNormal, NextSurface))
+			FHitResult HighestSurface;
+			if (!ProbeSurface(NextPlane, LiftNormal, HighestSurface, true))
 			{
-				FHitResult Ahead;
-				double SurfaceHeight = FVector::DotProduct(NextSurface.ImpactPoint - Leg.Contact, LiftNormal);
-				FHitResult HighestSurface = NextSurface;
-				if (ProbeSurface(NextPlane + Delta.GetSafeNormal() * (SoleSweepRadius * 2.0f), LiftNormal, Ahead))
+				HighestSurface = FHitResult();
+			}
+			FHitResult Ahead;
+			if (ProbeSurface(NextPlane + Delta.GetSafeNormal() * (SoleSweepRadius * 2.0f), LiftNormal, Ahead, true)
+				&& (!HighestSurface.IsValidBlockingHit() || FVector::DotProduct(Ahead.ImpactPoint - HighestSurface.ImpactPoint, LiftNormal) > 0.0))
+			{
+				HighestSurface = Ahead;
+			}
+
+			const double BaseHeight = AimStartSurfaceHeight + AimClearance;
+			const double CurrentHeight = FVector::DotProduct(CurrentSole - Leg.Contact, LiftNormal);
+			double Height = BaseHeight;
+			double MinimumHeight = BaseHeight;
+			if (HighestSurface.IsValidBlockingHit())
+			{
+				const double SurfaceHeight = FVector::DotProduct(HighestSurface.ImpactPoint - Leg.Contact, LiftNormal);
+				// Terrain anticipation excludes the extra swing clearance; a gap retains the last known height.
+				TerrainBodyHeight = SurfaceHeight;
+				if (SurfaceHeight > AimStartSurfaceHeight)
 				{
-					const double AheadHeight = FVector::DotProduct(Ahead.ImpactPoint - Leg.Contact, LiftNormal);
-					if (AheadHeight > SurfaceHeight)
-					{
-						SurfaceHeight = AheadHeight;
-						HighestSurface = Ahead;
-					}
+					const double FullHeight = SurfaceHeight + AimClearance;
+					const FVector SoleOffset = SwingPose.TransformVector(Leg.LocalSole);
+					MinimumHeight = FMath::Max(BaseHeight, SurfaceHeight + FMath::Min(AimClearance, MinimumStepClearance));
+					const bool bFullReach = IsReachable(Leg, BodyPose, HighestSurface.ImpactPoint + LiftNormal * AimClearance - SoleOffset,
+						MinKneeBend, MaxKneeBend)
+						&& IsReachable(Leg, BodyPose, OnStartPlane + LiftNormal * FullHeight - SoleOffset, MinKneeBend, MaxKneeBend);
+					Height = bFullReach ? FullHeight : MinimumHeight;
 				}
-				const float Height = FMath::Max(AimStartSurfaceHeight, SurfaceHeight) + Clearance;
-				const float CurrentHeight = FVector::DotProduct(CurrentSole - Leg.Contact, LiftNormal);
-				const bool bNeedClearance = Height > CurrentHeight + 0.1;
-				const FVector NextSole = bNeedClearance
-					? CurrentSole + LiftNormal * FMath::Min(Height - CurrentHeight, VerticalSpeed * DeltaSeconds)
-					: CurrentSole + Delta;
-				FTransform Next = SwingPose;
-				Next.AddToTranslation(NextSole - CurrentSole);
-				const bool Moved = IsReachable(Leg, BodyPose, MakeContactPose(Leg, NextSurface.ImpactPoint, NextSurface.ImpactNormal).GetLocation(),
-					MinKneeBend, MaxKneeBend) && Advance(Next, LiftNormal);
-				AimBlocked = !Moved || bNeedClearance;
-				if (!Moved && bNeedClearance && !bTriedStepUpCorrection)
+			}
+			bool bNeedClearance = Height > CurrentHeight + 0.1;
+			FVector NextSole = bNeedClearance
+				? CurrentSole + LiftNormal * FMath::Min(Height - CurrentHeight, static_cast<double>(VerticalSpeed * DeltaSeconds))
+				: CurrentSole + Delta;
+			FTransform Next = SwingPose;
+			Next.AddToTranslation(NextSole - CurrentSole);
+			bool Moved = Advance(Next, LiftNormal);
+			if (!Moved && bNeedClearance && CurrentHeight >= MinimumHeight - 0.1)
+			{
+				NextSole = CurrentSole + Delta;
+				Next = SwingPose;
+				Next.AddToTranslation(Delta);
+				Moved = Advance(Next, LiftNormal);
+				bNeedClearance = !Moved;
+			}
+			bAimBlocked = !Moved || bNeedClearance;
+			if (!Moved && bNeedClearance && HighestSurface.IsValidBlockingHit() && !bTriedStepUpCorrection)
+			{
+				bTriedStepUpCorrection = true;
+				const double SurfaceHeight = FVector::DotProduct(HighestSurface.ImpactPoint - Leg.Contact, LiftNormal);
+				for (const double RouteHeight : {Height, MinimumHeight})
 				{
-					bTriedStepUpCorrection = true;
-					const FVector Goal = HighestSurface.ImpactPoint
-						+ LiftNormal * (Clearance + FMath::Max(0.0, AimStartSurfaceHeight - SurfaceHeight));
-					if (IsReachable(Leg, BodyPose,
-						MakeContactPose(Leg, HighestSurface.ImpactPoint, HighestSurface.ImpactNormal).GetLocation(), MinKneeBend, MaxKneeBend)
-						&& FindLiftRoute(Leg, BodyPose, Clearance, MinKneeBend, MaxKneeBend, &Goal))
+					const float RouteClearance = RouteHeight - SurfaceHeight;
+					const FVector Goal = HighestSurface.ImpactPoint + LiftNormal * RouteClearance;
+					if (FindLiftRoute(Leg, BodyPose, Clearance, MinKneeBend, MaxKneeBend, &Goal))
 					{
 						bStepUpRoute = true;
+						StepUpClearance = RouteClearance;
 						RouteIndex = 1;
 						CandidateValid = ConfirmRequested = false;
 						Phase = EQuadFootPhase::Raising;
 						return;
 					}
+					if (Height == MinimumHeight)
+					{
+						break;
+					}
 				}
-				if (Moved && !bNeedClearance && Velocity.Length() >= MinHeadingSpeed)
-				{
-					Heading = Delta.GetSafeNormal();
-					FTransform Turned = SwingPose;
-					Turned.SetRotation(FQuat::Slerp(SwingPose.GetRotation(),
-						ContactFrame(Heading, LiftNormal) * Leg.FootToContact, 1.0 - FMath::Exp(-12.0f * DeltaSeconds)).GetNormalized());
-					Turned.SetLocation(NextSole - Turned.TransformVector(Leg.LocalSole));
-					Advance(Turned, LiftNormal);
-				}
+			}
+			if (Moved && !bNeedClearance && Velocity.Length() >= MinHeadingSpeed)
+			{
+				Heading = Delta.GetSafeNormal();
+				FTransform Turned = SwingPose;
+				Turned.SetRotation(FQuat::Slerp(SwingPose.GetRotation(),
+					ContactFrame(Heading, LiftNormal) * Leg.FootToContact, 1.0 - FMath::Exp(-12.0f * DeltaSeconds)).GetNormalized());
+				Turned.SetLocation(NextSole - Turned.TransformVector(Leg.LocalSole));
+				Advance(Turned, LiftNormal);
 			}
 		}
 
-		const bool bAtAimOrigin = AimInput.IsNearlyZero()
-			&& FVector::VectorPlaneProject(CurrentSole - AimStartSole, LiftNormal).IsNearlyZero(0.1);
-		CandidateValid = (!AimBlocked || bAtAimOrigin) && UpdateLandingCandidate(Leg, MinKneeBend, MaxKneeBend);
+		CandidateValid = !bAimBlocked && UpdateLandingCandidate(Leg, MinKneeBend, MaxKneeBend);
 		if (ConfirmRequested && CandidateValid)
 		{
 			BeginLowering();
@@ -1317,6 +1560,7 @@ void UQuadFootStepComponent::AdvanceSubstep(const float DeltaSeconds, const floa
 	}
 	const FVector Normal = LandingSurface.ImpactNormal;
 	const FVector LandingContact = LandingSurface.ImpactPoint;
+	TerrainBodyHeight = FVector::DotProduct(LandingContact - Leg.Contact, LiftNormal);
 	const double Height = FMath::Max(0.0, FVector::DotProduct(CurrentSole - LandingContact, Normal));
 	const FVector GoalSole = LandingApproach ? LandingContact + Normal * Height : LandingContact;
 	const FVector NextSole = FMath::VInterpConstantTo(CurrentSole, GoalSole, DeltaSeconds, VerticalSpeed);
@@ -1327,7 +1571,6 @@ void UQuadFootStepComponent::AdvanceSubstep(const float DeltaSeconds, const floa
 	if (!Advance(Next, Normal))
 	{
 		CandidateValid = false;
-		AimBlocked = true;
 		Phase = EQuadFootPhase::Aiming;
 		return;
 	}
@@ -1397,28 +1640,35 @@ bool UQuadFootStepComponent::BuildMode8BodyTarget(const FTransform& Current, FTr
         const bool RightAir = OtherSwing.bFootAirborne && Index == OtherSwing.ActiveLegID;
         FVector Point = Leg.Contact;
         if (LeftAir)
-            Point += FVector::VectorPlaneProject(SwingPose.TransformPosition(Leg.LocalSole) - BodyFollowStartSole, LiftNormal);
+            Point += FVector::VectorPlaneProject(SwingPose.TransformPosition(Leg.LocalSole) - BodyFollowStartSole, LiftNormal)
+                + LiftNormal * TerrainBodyHeight;
         else if (RightAir)
-            Point += FVector::VectorPlaneProject(OtherSwing.SwingPose.TransformPosition(Leg.LocalSole) - OtherSwing.BodyFollowStartSole, OtherSwing.LiftNormal);
-        // Retain the last contact normal during a lift: selection alone must not tilt the body.
+            Point += FVector::VectorPlaneProject(OtherSwing.SwingPose.TransformPosition(Leg.LocalSole) - OtherSwing.BodyFollowStartSole, OtherSwing.LiftNormal)
+                + OtherSwing.LiftNormal * OtherSwing.TerrainBodyHeight;
+        // Contact normals are the orientation hint; terrain heights determine the fitted tilt.
         SupportUp += Leg.Normal;
         Points.Add(Point);
         Nominal.Add(Leg.NominalContact);
         Weights.Add(1.0f);
     }
-    // Real support normals determine height/tilt. Virtual planar targets contribute
-    // centroid/yaw, but raised feet never become physical support contacts.
     SupportUp = SupportUp.GetSafeNormal();
     if (SupportUp.IsNearlyZero()) SupportUp = Current.GetUnitAxis(EAxis::Z);
+    // Lazy calibration is retained for components constructed without InitializeFootSteps.
+    if (!bMode8BodyCalibrated)
+    {
+        TArray<FVector> Contacts;
+        for (const FLeg& Leg : Legs) Contacts.Add(Leg.Contact);
+        Normals.Init(SupportUp, Points.Num());
+        const FQuadBodyPose Baseline = UQuadIKMathLibrary::ComputeSupportBodyPose(Contacts, Normals, Weights, Nominal, SupportUp);
+        if (!Baseline.bValid) return false;
+        Mode8BodyOffset = Baseline.Transform.GetRotation().UnrotateVector(Current.GetLocation() - Baseline.Transform.GetLocation());
+        bMode8BodyCalibrated = true;
+    }
+    SupportUp = FitTerrainUp(Points, SupportUp);
     Normals.Init(SupportUp, Points.Num());
     const FQuadBodyPose Pose = UQuadIKMathLibrary::ComputeSupportBodyPose(Points, Normals, Weights, Nominal, SupportUp);
     if (!Pose.bValid) return false;
     Target = Pose.Transform;
-    if (!bMode8BodyCalibrated)
-    {
-        Mode8BodyOffset = Target.GetRotation().UnrotateVector(Current.GetLocation() - Target.GetLocation());
-        bMode8BodyCalibrated = true;
-    }
     Target.AddToTranslation(Target.GetRotation().RotateVector(Mode8BodyOffset));
     Target.SetScale3D(Current.GetScale3D());
     return true;
@@ -1432,25 +1682,27 @@ FTransform UQuadFootStepComponent::ResolveFootBodyPose(const FTransform& Support
 	}
 
 	const FTransform Current = Mesh->GetComponentTransform();
+    const bool bContinuousFollow = ControlMode == EQuadLegControlMode::DualDirectButtons
+        || ControlMode == EQuadLegControlMode::DualDirectionalSticks;
     if (IsDualMode())
     {
         if (Phase == EQuadFootPhase::PreparingLift) return PreparedBodyPose;
         if (OtherSwing.Phase == EQuadFootPhase::PreparingLift) return OtherSwing.PreparedBodyPose;
-        if (ControlMode != EQuadLegControlMode::DualDirectButtons && ((bFootAirborne && OtherSwing.bFootAirborne) || OtherSwing.Phase == EQuadFootPhase::Raising || OtherSwing.Phase == EQuadFootPhase::Returning)) return Current;
+        if (!bContinuousFollow && ((bFootAirborne && OtherSwing.bFootAirborne) || OtherSwing.Phase == EQuadFootPhase::Raising || OtherSwing.Phase == EQuadFootPhase::Returning)) return Current;
     }
     if (Phase == EQuadFootPhase::PreparingLift)
 	{
 		return PreparedBodyPose;
 	}
-	if (ControlMode != EQuadLegControlMode::DualDirectButtons && (Phase == EQuadFootPhase::Raising || Phase == EQuadFootPhase::Returning))
+	if (!bContinuousFollow && (Phase == EQuadFootPhase::Raising || Phase == EQuadFootPhase::Returning))
 	{
 		return Current;
 	}
 	FTransform Desired = SupportPose;
-    if (ControlMode == EQuadLegControlMode::DualDirectButtons && !BuildMode8BodyTarget(Current, Desired)) return Current;
+    if (bContinuousFollow && !BuildMode8BodyTarget(Current, Desired)) return Current;
 	Desired.SetScale3D(Current.GetScale3D());
 	const bool bSwinging = bFootAirborne && Legs.IsValidIndex(ActiveLegID);
-	if (bSwinging && ControlMode != EQuadLegControlMode::DualDirectButtons)
+	if (bSwinging && !bContinuousFollow)
 	{
 		const FLeg& SwingLeg = Legs[ActiveLegID];
 		const FVector Sole = SwingPose.TransformPosition(SwingLeg.LocalSole);
@@ -1464,12 +1716,28 @@ FTransform UQuadFootStepComponent::ResolveFootBodyPose(const FTransform& Support
 	{
 		FTransform Next;
 		Next.Blend(Current, Desired, Alpha);
-        if (ControlMode == EQuadLegControlMode::DualDirectButtons)
+        if (bContinuousFollow)
         {
             const FVector PelvisLocal = Mesh->GetComponentTransform().InverseTransformPosition(Mesh->GetSocketLocation(PelvisSocket));
             const FCollisionQueryParams Query(SCENE_QUERY_STAT(QuadDualBodyFollow), false, GetOwner());
-            if (GetWorld()->SweepTestByChannel(Current.TransformPosition(PelvisLocal), Next.TransformPosition(PelvisLocal),
-                FQuat::Identity, ECC_Visibility, FCollisionShape::MakeSphere(35.0f), Query)) continue;
+            const FVector Start = Current.TransformPosition(PelvisLocal);
+            bool bClear = false;
+            for (int32 Slide = 0; Slide < 4; ++Slide)
+            {
+                FHitResult Hit;
+                const FVector End = Next.TransformPosition(PelvisLocal);
+                if (!GetWorld()->SweepSingleByChannel(Hit, Start, End, FQuat::Identity,
+                    ECC_Visibility, FCollisionShape::MakeSphere(35.0f), Query))
+                {
+                    bClear = true;
+                    break;
+                }
+                if (Hit.bStartPenetrating || Hit.Normal.IsNearlyZero()) break;
+                // Follow the blocking surface instead of freezing both height and planar motion at a step edge.
+                const double IntoSurface = FVector::DotProduct(End - Hit.Location, Hit.Normal);
+                Next.AddToTranslation(Hit.Normal * (FMath::Max(0.0, -IntoSurface) + 0.1));
+            }
+            if (!bClear) continue;
         }
 
 		// Keep the planted targets fixed and limit the body motion to the available leg reach.

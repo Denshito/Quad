@@ -70,6 +70,53 @@ namespace
 	}
 }
 
+void UQuadFootStepComponent::BeginPlay()
+{
+    Super::BeginPlay();
+    auto* Body = GetOwner()->FindComponentByClass<USkeletalMeshComponent>();
+    if (!Body || Body->GetBoneIndex(TEXT("cockpit")) == INDEX_NONE) return;
+
+    // SKM_QuadRobot reference geometry in bone-local centimetres. Block pawn
+    // sweeps only: foot probes, IK, camera traces and grip queries stay unchanged.
+    auto AddBox = [Body](FName Bone, FVector Center, FVector Extent)
+    {
+        if (Body->GetBoneIndex(Bone) == INDEX_NONE) return;
+        auto* Box = NewObject<UBoxComponent>(Body->GetOwner(), NAME_None, RF_Transient);
+        Box->ComponentTags.Add(TEXT("QuadWalkable"));
+        Box->SetupAttachment(Body, Bone);
+        Box->SetRelativeLocation(Center);
+        Box->InitBoxExtent(Extent);
+        Box->SetCollisionObjectType(ECC_WorldDynamic);
+        Box->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
+        Box->SetCollisionResponseToAllChannels(ECR_Ignore);
+        Box->SetCollisionResponseToChannel(ECC_Pawn, ECR_Block);
+        Box->SetGenerateOverlapEvents(false);
+        Box->SetCanEverAffectNavigation(false);
+        Box->CanCharacterStepUpOn = ECB_Yes;
+        // The wall stance puts the feet at 45 degrees, just past the
+        // standard character slope limit. Do not change terrain elsewhere.
+        Box->SetWalkableSlopeOverride(FWalkableSlopeOverride(WalkableSlope_Increase, 50.f));
+        Box->RegisterComponent();
+    };
+    // Extend the shell to the rear mounting plate so Otto's plane near
+    // the wall intersects the same silhouette seen from the side camera.
+    AddBox(TEXT("cockpit"), FVector(96,0,-40), FVector(120,178,72));
+    AddBox(TEXT("cockpit"), FVector(96,0,76), FVector(120,97,44));
+    AddBox(TEXT("cockpit"), FVector(96,0,-140), FVector(120,112,28));
+    AddBox(TEXT("Pelvis"), FVector::ZeroVector, FVector(106,106,37));
+    for (const TCHAR* Suffix : {TEXT("lu"), TEXT("ld"), TEXT("ru"), TEXT("rd")})
+    {
+        const bool bLeft = Suffix[0] == 'l';
+        const float Sign = bLeft ? -1.f : 1.f;
+        AddBox(*FString::Printf(TEXT("hip_%s"), Suffix),
+            FVector(bLeft ? 120 : 133,0,Sign*9), FVector(bLeft ? 112 : 125,49,57));
+        AddBox(*FString::Printf(TEXT("knee_%s"), Suffix),
+            FVector(94,0,-Sign*6), FVector(123,43,54));
+        AddBox(*FString::Printf(TEXT("foot_%s"), Suffix),
+            FVector(-6,0,Sign*20), FVector(100,62,42));
+    }
+}
+
 bool UQuadFootStepComponent::InitializeFootSteps(USkeletalMeshComponent* SkeletalMesh)
 {
 	if (Interaction && Interaction->bDispatching)
@@ -85,21 +132,17 @@ bool UQuadFootStepComponent::InitializeFootSteps(USkeletalMeshComponent* Skeleta
     bMode8BodyCalibrated = false;
 	Legs.Reset();
     OtherSwing = FIndependentSwing();
-    DualTriggerDown[0] = DualTriggerDown[1] = false;
+    bParking[0] = bParking[1] = false;
+    bAwaitManualAim[0] = bAwaitManualAim[1] = false;
     DualHeldSlot[0] = DualHeldSlot[1] = INDEX_NONE;
-    DirectionalSelectionArmed[0] = DirectionalSelectionArmed[1] = false;
+    DualDriveLeg[0] = DualDriveLeg[1] = INDEX_NONE;
+    DualSelectorHeld[0] = DualSelectorHeld[1] = false;
+    DualPlantLatch[0] = DualPlantLatch[1] = false;
+    GripLandingSlot = INDEX_NONE;
+    for (int32& Slot : GripSlots) Slot = INDEX_NONE;
 	ActiveLegID = FocusedLegID = LastRequestedID = INDEX_NONE;
-	PendingLegID = DirectControlLegID = INDEX_NONE;
-	LastControlledLegID = 0;
-	NextSideLeg[0] = 3; NextSideLeg[1] = 0;
-	StickButtonsDown[0] = StickButtonsDown[1] = false;
-	HeldStickSide = INDEX_NONE;
-	ControlMode = PendingControlMode = EQuadLegControlMode::LeftStick;
-	bControlModeChangePending = bControlLandingRequested = bModeButtonDown = false;
-	for (bool& bDown : LegButtonsDown)
-	{
-		bDown = false;
-	}
+	ControlMode = EQuadLegControlMode::DualDirectButtons;
+	bControlLandingRequested = false;
 	Phase = EQuadFootPhase::Planted;
 	AimInput = FVector2D::ZeroVector;
 	ConfirmRequested = CandidateValid = false;
@@ -114,14 +157,20 @@ bool UQuadFootStepComponent::InitializeFootSteps(USkeletalMeshComponent* Skeleta
 		return false;
 	}
 
-	    // Capture the placed body frame once, not when the control mode changes.
-    HeadingSource = GetOwner()->FindComponentByClass<UBoxComponent>();
-    if (!HeadingSource.IsValid()) HeadingSource = Mesh;
+    // Capture the placed body frame for heading-relative shoulder-button mapping.
+    HeadingSource = Mesh;
+    TInlineComponentArray<UBoxComponent*> Boxes(GetOwner());
+    for (UBoxComponent* Box : Boxes)
+    {
+        if (!Box->ComponentHasTag(TEXT("QuadWalkable")))
+        {
+            HeadingSource = Box;
+            break;
+        }
+    }
     InitialHeading = HeadingSource->GetForwardVector();
     InitialHeadingUp = HeadingSource->GetUpVector();
     HeadingTurn = 0;
-    NextHeadingSlot[0] = 0; NextHeadingSlot[1] = 1;
-    ControllingSide = INDEX_NONE;
     const FVector MeshUp = Mesh->GetUpVector();
 	const FName FootTips[] = {TEXT("foot_tip_lu"), TEXT("foot_tip_ld"), TEXT("foot_tip_rd"), TEXT("foot_tip_ru")};
 	const FTransform MeshTransform = Mesh->GetComponentTransform();
@@ -134,8 +183,12 @@ bool UQuadFootStepComponent::InitializeFootSteps(USkeletalMeshComponent* Skeleta
 		{
 			Legs.Reset();
     OtherSwing = FIndependentSwing();
-    DualTriggerDown[0] = DualTriggerDown[1] = false;
     DualHeldSlot[0] = DualHeldSlot[1] = INDEX_NONE;
+    DualDriveLeg[0] = DualDriveLeg[1] = INDEX_NONE;
+    DualSelectorHeld[0] = DualSelectorHeld[1] = false;
+    DualPlantLatch[0] = DualPlantLatch[1] = false;
+    GripLandingSlot = INDEX_NONE;
+    for (int32& Slot : GripSlots) Slot = INDEX_NONE;
 			return false;
 		}
 
@@ -193,27 +246,13 @@ bool UQuadFootStepComponent::InitializeFootSteps(USkeletalMeshComponent* Skeleta
 
 void UQuadFootStepComponent::RequestFootSelection(const int32 RequestedID)
 {
-	if (ControlMode != EQuadLegControlMode::LeftStick || bControlModeChangePending
-		|| (Interaction && Interaction->bDispatching))
-	{
-		return;
-	}
-	if (LastRequestedID == RequestedID)
-	{
-		return;
-	}
-	LastRequestedID = RequestedID;
-	if (Phase != EQuadFootPhase::Planted || !Legs.IsValidIndex(RequestedID))
-	{
-		return;
-	}
-	BeginFootSelection(RequestedID);
+    // Compatibility stub for existing Blueprint nodes. Mode 8 owns all leg input.
 }
 
 void UQuadFootStepComponent::BeginFootSelection(const int32 RequestedID)
 {
+    GripLandingSlot = INDEX_NONE;
 	FocusedLegID = RequestedID;
-	LastControlledLegID = RequestedID;
 	AimInput = FVector2D::ZeroVector;
 	if (Interaction && Interaction->GetGripMode(RequestedID) != EQuadGripMode::None)
 	{
@@ -245,83 +284,21 @@ void UQuadFootStepComponent::BeginFootSelection(const int32 RequestedID)
 
 void UQuadFootStepComponent::CycleControlMode()
 {
-	if (Interaction && Interaction->bDispatching)
-	{
-		return;
-	}
-	const EQuadLegControlMode From = bControlModeChangePending ? PendingControlMode : ControlMode;
-	PendingControlMode = static_cast<EQuadLegControlMode>((static_cast<uint8>(From) + 1) % 9);
-	bControlModeChangePending = true;
-	PendingLegID = DirectControlLegID = INDEX_NONE;
-	HeldStickSide = INDEX_NONE;
-	bControlLandingRequested = true;
+    // Compatibility stub for existing Blueprint nodes. Mode 8 owns all leg input.
 }
 
-void UQuadFootStepComponent::HandleLegControlButton(const int32 LegID, const bool bPressed)
+void UQuadFootStepComponent::HandleLegControlButton(int32 LegID, bool bPressed)
 {
-	if (!Legs.IsValidIndex(LegID) || bControlModeChangePending || (Interaction && Interaction->bDispatching))
-	{
-		return;
-	}
-	if (ControlMode == EQuadLegControlMode::DirectButtons)
-	{
-		if (bPressed)
-		{
-			DirectControlLegID = PendingLegID = LegID;
-			bControlLandingRequested = Phase != EQuadFootPhase::Planted;
-		}
-		else if (DirectControlLegID == LegID)
-		{
-			DirectControlLegID = PendingLegID = INDEX_NONE;
-			bControlLandingRequested = true;
-		}
-	}
-	else if (ControlMode == EQuadLegControlMode::Sequential && bPressed)
-	{
-		if (LegID == 3) // RT: plant without selecting another leg.
-		{
-			PendingLegID = INDEX_NONE;
-			bControlLandingRequested = true;
-		}
-		else if (LegID == 1 || LegID == 2)
-		{
-			const int32 From = PendingLegID != INDEX_NONE ? PendingLegID : LastControlledLegID;
-			PendingLegID = (From + (LegID == 2 ? 3 : 1)) % 4;
-			bControlLandingRequested = Phase != EQuadFootPhase::Planted;
-		}
-	}
+    // Compatibility stub for existing Blueprint nodes; selection is polled per side.
 }
 
 void UQuadFootStepComponent::ProcessControlRequests()
 {
-	if (bControlLandingRequested)
-	{
-		ConfirmFootPlacementInternal();
-		if (Phase != EQuadFootPhase::Planted)
-		{
-			return;
-		}
-		bControlLandingRequested = false;
-	}
-	if (Phase != EQuadFootPhase::Planted)
-	{
-		return;
-	}
-	if (bControlModeChangePending)
-	{
-		if (IsDualMode() && OtherSwing.Phase != EQuadFootPhase::Planted) return;
-		ControlMode = PendingControlMode;
-        DirectionalSelectionArmed[0] = DirectionalSelectionArmed[1] = false;
-		bControlModeChangePending = false;
-		LastRequestedID = INDEX_NONE;
-		AimInput = FVector2D::ZeroVector;
-	}
-	else if (Legs.IsValidIndex(PendingLegID))
-	{
-		const int32 Next = PendingLegID;
-		PendingLegID = INDEX_NONE;
-		BeginFootSelection(Next);
-	}
+    if (bControlLandingRequested)
+    {
+        ConfirmFootPlacementInternal();
+        if (Phase == EQuadFootPhase::Planted) bControlLandingRequested = false;
+    }
 }
 
 int32 UQuadFootStepComponent::HeadingQuarter(float Degrees)
@@ -349,125 +326,14 @@ void UQuadFootStepComponent::UpdateHeadingMapping()
     HeadingTurn = HeadingQuarter(Degrees);
 }
 
-void UQuadFootStepComponent::PollControlInput()
-{
-	const APawn* Pawn = Cast<APawn>(GetOwner());
-	const APlayerController* PC = Pawn ? Cast<APlayerController>(Pawn->GetController()) : nullptr;
-	const bool bLocal = PC && PC->IsLocalController();
-	const bool bModeDown = bLocal && (PC->IsInputKeyDown(EKeys::Gamepad_DPad_Up) || PC->IsInputKeyDown(EKeys::Tab));
-	if (bModeDown && !bModeButtonDown)
-	{
-		CycleControlMode();
-	}
-	bModeButtonDown = bModeDown;
-	const float Threshold = FMath::Clamp(TriggerPressThreshold, 0.01f, 1.0f);
-	const bool Buttons[] = {
-		bLocal && PC->GetInputAnalogKeyState(EKeys::Gamepad_LeftTriggerAxis) >= Threshold,
-		bLocal && PC->IsInputKeyDown(EKeys::Gamepad_LeftShoulder),
-		bLocal && PC->IsInputKeyDown(EKeys::Gamepad_RightShoulder),
-		bLocal && PC->GetInputAnalogKeyState(EKeys::Gamepad_RightTriggerAxis) >= Threshold
-	};
-	for (int32 Index = 0; Index < UE_ARRAY_COUNT(Buttons); ++Index)
-	{
-		if (Buttons[Index] != LegButtonsDown[Index])
-		{
-			const int32 LegID = ControlMode == EQuadLegControlMode::DirectButtons ? 3 - Index : Index;
-			HandleLegControlButton(LegID, Buttons[Index]);
-			LegButtonsDown[Index] = Buttons[Index];
-		}
-	}
-	const bool bHeadingMode = ControlMode == EQuadLegControlMode::HeadingRelativeTriggers;
-    if (bHeadingMode) UpdateHeadingMapping();
-    const bool bTriggerMode = ControlMode == EQuadLegControlMode::AlternatingTriggers || bHeadingMode;
-	const bool StickDown[] = {
-        bLocal && (bTriggerMode ? Buttons[0] : PC->IsInputKeyDown(EKeys::Gamepad_LeftThumbstick)),
-        bLocal && (bTriggerMode ? Buttons[3] : PC->IsInputKeyDown(EKeys::Gamepad_RightThumbstick))
-    };
-    if (bLocal && (ControlMode == EQuadLegControlMode::AlternatingSticks || bTriggerMode) && !bControlModeChangePending)
-    {
-        for (int32 Side = 0; Side < 2; ++Side)
-        {
-            // Busy presses are ignored, not queued; require a fresh press after landing.
-            if (StickDown[Side] && !StickButtonsDown[Side] && HeldStickSide == INDEX_NONE
-                && Phase == EQuadFootPhase::Planted && !bControlLandingRequested)
-            {
-                const int32 Leg = bHeadingMode ? ResolveHeadingLeg(NextHeadingSlot[Side]) : NextSideLeg[Side];
-                if (!Interaction || Interaction->GetGripMode(Leg) == EQuadGripMode::None)
-                {
-                    HeldStickSide = Side;
-                    ControllingSide = Side;
-                    BeginFootSelection(Leg);
-                    if (bHeadingMode) NextHeadingSlot[Side] = Side == 0 ? (NextHeadingSlot[Side] == 0 ? 3 : 0) : (NextHeadingSlot[Side] == 1 ? 2 : 1);
-                    else NextSideLeg[Side] = Side == 0 ? (Leg == 3 ? 2 : 3) : (Leg == 0 ? 1 : 0);
-                }
-            }
-            if (!StickDown[Side] && StickButtonsDown[Side] && HeldStickSide == Side)
-            {
-                HeldStickSide = INDEX_NONE;
-                bControlLandingRequested = true;
-            }
-        }
-        // Keep the owner stick available to correct an invalid landing after release.
-        const int32 Side = HeldStickSide != INDEX_NONE ? HeldStickSide
-            : (Phase != EQuadFootPhase::Planted && ActiveLegID != INDEX_NONE ? (bHeadingMode ? ControllingSide : (ActiveLegID >= 2 ? 0 : 1)) : INDEX_NONE);
-        const FVector2D Input = Side == INDEX_NONE ? FVector2D::ZeroVector : FVector2D(
-            PC->GetInputAnalogKeyState(Side == 0 ? EKeys::Gamepad_LeftX : EKeys::Gamepad_RightX),
-            PC->GetInputAnalogKeyState(Side == 0 ? EKeys::Gamepad_LeftY : EKeys::Gamepad_RightY));
-        // Both sticks share horizontal direction; preserve the tested per-stick vertical convention.
-        const float VerticalDirection = Side == 1 ? -1.0f : 1.0f;
-        UpdateFootAimInput(FVector2D(Input.X, -Input.Y * VerticalDirection));
-    }
-    StickButtonsDown[0] = StickDown[0];
-    StickButtonsDown[1] = StickDown[1];
-    if (bLocal && bShowControlMode && GEngine)
-	{
-		GEngine->AddOnScreenDebugMessage(reinterpret_cast<uint64>(this), 0.1f, FColor::Cyan, GetControlModeLabel());
-	}
-}
-
 FString UQuadFootStepComponent::GetControlModeLabel() const
 {
-	const auto Name = [](const EQuadLegControlMode Mode) -> const TCHAR*
-	{
-		switch (Mode)
-		{
-		case EQuadLegControlMode::DirectButtons: return TEXT("4 buttons (hold / release)");
-		case EQuadLegControlMode::DualDirectionalSticks: return TEXT("Mode 9: both sticks select + aim all feet; LB/RB plant; center to reselect");
-		case EQuadLegControlMode::DualDirectButtons: return TEXT("Mode 8: LB/LT left front/rear, RB/RT right front/rear; hold aim, release plant");
-		case EQuadLegControlMode::DualStickSelect: return TEXT("Mode 7: sticks up/down select + aim; LT/RT plant; dual feet");
-		case EQuadLegControlMode::HeadingRelativeTriggers: return TEXT("Heading-relative LT/RT + sticks (mode 6)");
-		case EQuadLegControlMode::AlternatingTriggers: return TEXT("LT/RT hold + same-side stick aim; release plant; alternate front/back");
-		case EQuadLegControlMode::AlternatingSticks: return TEXT("L3/R3 hold + same stick aim; release plant; alternate front/back");
-		case EQuadLegControlMode::Sequential: return TEXT("RB clockwise / LB counterclockwise / RT plant");
-		default: return TEXT("Left stick / RB plant");
-		}
-	};
-	FString Label = FString::Printf(TEXT("Leg control: %s | D-pad Up / Tab: change"), Name(ControlMode));
-	if (bControlModeChangePending)
-	{
-		Label += FString::Printf(TEXT(" | Land first -> %s"), Name(PendingControlMode));
-	}
-	else if (bControlLandingRequested && Phase != EQuadFootPhase::Planted)
-	{
-		Label += TEXT(" | Waiting to land (right stick: adjust)");
-	}
-    if (ControlMode == EQuadLegControlMode::DualDirectionalSticks)
-    {
-        const auto SideLabel = [](EQuadFootPhase State, int32 Leg, bool Landing, bool Armed)
-        {
-            if (State == EQuadFootPhase::Planted) return FString(Armed ? TEXT("ready") : TEXT("center stick"));
-            return FString::Printf(TEXT("leg %d%s"), Leg, Landing ? TEXT(" (landing / adjust)") : TEXT(""));
-        };
-        Label += FString::Printf(TEXT(" | L: %s | R: %s"),
-            *SideLabel(Phase, ActiveLegID, bControlLandingRequested, DirectionalSelectionArmed[0]),
-            *SideLabel(OtherSwing.Phase, OtherSwing.ActiveLegID, OtherSwing.bControlLandingRequested, DirectionalSelectionArmed[1]));
-    }
-	return Label;
+    return TEXT("Mode 8: LB/LT left front/rear, RB/RT right front/rear; hold aim/drive, release plant/keep grip; selector + L3/R3 land and grip / release");
 }
 
 void UQuadFootStepComponent::SetFootAimInput(const FVector2D Input)
 {
-	if (ControlMode != EQuadLegControlMode::AlternatingSticks && ControlMode != EQuadLegControlMode::AlternatingTriggers && ControlMode != EQuadLegControlMode::HeadingRelativeTriggers && !IsDualMode()) UpdateFootAimInput(Input);
+    // Compatibility stub for existing Blueprint nodes. Mode 8 owns all leg input.
 }
 
 void UQuadFootStepComponent::UpdateFootAimInput(const FVector2D Input)
@@ -503,37 +369,45 @@ int32 UQuadFootStepComponent::GetActiveLegID() const
 
 void UQuadFootStepComponent::ToggleFocusedGrip()
 {
-	if (!Interaction || Interaction->bDispatching || Phase != EQuadFootPhase::Planted || !Legs.IsValidIndex(FocusedLegID))
+	// Legacy entry point: grabbing now requires a side's selector plus L3/R3.
+}
+
+void UQuadFootStepComponent::ToggleSideGrip(int32 Side, float MinBend, float MaxBend)
+{
+	const int32 LegID = FocusedLegID;
+	if (!Mesh || (Interaction && Interaction->bDispatching) || !DualSelectorHeld[Side] || DualHeldSlot[Side] == INDEX_NONE
+		|| !Legs.IsValidIndex(LegID)) return;
+	if (Interaction && Interaction->GetGripMode(LegID) != EQuadGripMode::None)
 	{
+		Interaction->ReleaseGrip(LegID, EQuadGripEndReason::Released);
+		DualDriveLeg[Side] = INDEX_NONE;
+		if (Interaction->Feet[LegID].bNeedsLanding) BeginGripRecovery(LegID);
 		return;
 	}
-	if (Interaction->GetGripMode(FocusedLegID) == EQuadGripMode::None)
-	{
-		Interaction->BeginGrip(FocusedLegID, Legs[FocusedLegID].Planted, *Mesh);
-		if (Interaction->GetGripMode(FocusedLegID) != EQuadGripMode::None)
-		{
-			ActiveLegID = INDEX_NONE;
-		}
-	}
-	else
-	{
-		Interaction->ReleaseGrip(FocusedLegID, EQuadGripEndReason::Released);
-		if (Interaction->Feet[FocusedLegID].bNeedsLanding)
-		{
-			BeginGripRecovery(FocusedLegID);
-		}
-	}
-	AimInput = FVector2D::ZeroVector;
+    // One press requests a safe landing, then attempts grip on that exact contact.
+    // A failed candidate is not queued: the player keeps controlling the airborne foot.
+    if (Phase == EQuadFootPhase::Lowering || ActiveLegID != LegID) return;
+    if (!UpdateLandingCandidate(Legs[LegID], MinBend, MaxBend)) return;
+    GripLandingSlot = DualHeldSlot[Side];
+    ActiveLegID = LegID;
+    CandidateValid = true;
+    ConfirmRequested = bControlLandingRequested = false;
+    bFootAirborne = true;
+    BodyPreparationOffset = FVector::ZeroVector;
+    LiftRoute.Reset();
+    BeginLowering();
 }
 
 void UQuadFootStepComponent::BeginGripRecovery(const int32 LegID)
 {
+    GripLandingSlot = INDEX_NONE;
 	const FLeg& Leg = Legs[LegID];
 	ActiveLegID = LegID;
 	SwingPose = Interaction->Feet[LegID].GripTarget;
 	LiftNormal = Leg.Normal;
 	Heading = (SwingPose.GetRotation() * Leg.FootToContact.Inverse()).GetForwardVector();
 	AimStartSole = SwingPose.TransformPosition(Leg.LocalSole);
+	BodyFollowStartSole = AimStartSole;
 	AimStartSurfaceHeight = 0.0;
 	BodyPreparationOffset = FVector::ZeroVector;
 	ConfirmRequested = CandidateValid = false;
@@ -567,7 +441,8 @@ FVector UQuadFootStepComponent::GetAimVelocity(const FVector& Normal, const floa
 	return FVector::ZeroVector;
 }
 
-void UQuadFootStepComponent::AdvanceGrips(const float DeltaSeconds, const float MoveSpeed, const float MinBend, const float MaxBend)
+void UQuadFootStepComponent::AdvanceGrips(const float DeltaSeconds, const float MoveSpeed, const float MinBend, const float MaxBend,
+	const int32 Side)
 {
 	if (!Interaction || Interaction->bDispatching)
 	{
@@ -576,6 +451,8 @@ void UQuadFootStepComponent::AdvanceGrips(const float DeltaSeconds, const float 
 	const FTransform BodyPose = Mesh->GetComponentTransform();
 	for (int32 Index = 0; Index < Legs.Num(); ++Index)
 	{
+		if (Side != INDEX_NONE && (GripSlots[Index] == INDEX_NONE
+			|| ((GripSlots[Index] == 3 || GripSlots[Index] == 0) ? 0 : 1) != Side)) continue;
 		const FLeg& Leg = Legs[Index];
 		auto& Foot = Interaction->Feet[Index];
 		if (Foot.bContact && !Foot.Contact.Hit.GetComponent())
@@ -608,7 +485,8 @@ void UQuadFootStepComponent::AdvanceGrips(const float DeltaSeconds, const float 
 		}
 		Foot.GripTarget = Next;
 
-		const bool bDriving = FocusedLegID == Index && Phase == EQuadFootPhase::Planted;
+		const bool bDriving = Side != INDEX_NONE ? DualDriveLeg[Side] == Index
+			: FocusedLegID == Index && Phase == EQuadFootPhase::Planted;
 		FVector Velocity = bDriving ? GetAimVelocity(Leg.Normal, MoveSpeed) : FVector::ZeroVector;
 		if (bAnchored)
 		{
@@ -665,10 +543,7 @@ void UQuadFootStepComponent::AdvanceGrips(const float DeltaSeconds, const float 
 
 void UQuadFootStepComponent::ConfirmFootPlacement()
 {
-	if (ControlMode == EQuadLegControlMode::LeftStick && !bControlModeChangePending)
-	{
-		ConfirmFootPlacementInternal();
-	}
+    // Compatibility stub for existing Blueprint nodes. Mode 8 owns all leg input.
 }
 
 void UQuadFootStepComponent::ConfirmFootPlacementInternal()
@@ -929,7 +804,7 @@ bool UQuadFootStepComponent::PlanInitialLift(const FLeg& Leg, const float Cleara
 
 	const FVector Inward = ContactFrame(BodyPose.TransformPosition(Leg.HipLocal) - Leg.Contact, LiftNormal).GetForwardVector();
 	// A swinging second leg forbids torso preparation, but foot-only recovery is still safe.
-	const bool bCanPrepareBody = !IsDualMode() || OtherSwing.Phase == EQuadFootPhase::Planted;
+	const bool bCanPrepareBody = OtherSwing.Phase == EQuadFootPhase::Planted;
 	for (int32 Distance = 5; bCanPrepareBody && Distance <= 15; Distance += 5)
 	{
 		for (int32 Direction = 0; Direction < 8; ++Direction)
@@ -1122,93 +997,116 @@ void UQuadFootStepComponent::SwapDualState()
     Swap(CandidateValid, OtherSwing.CandidateValid);
     Swap(LiftDiagnostic, OtherSwing.LiftDiagnostic);
     Swap(bControlLandingRequested, OtherSwing.bControlLandingRequested);
-}
-
-bool UQuadFootStepComponent::IsDualMode() const
-{
-    return ControlMode == EQuadLegControlMode::DualStickSelect || ControlMode == EQuadLegControlMode::DualDirectButtons
-        || ControlMode == EQuadLegControlMode::DualDirectionalSticks;
-}
-
-int32 UQuadFootStepComponent::SelectDirectionalLeg(FVector2D Direction, int32 ExcludedLeg) const
-{
-    if (Direction.IsNearlyZero()) return INDEX_NONE;
-    // Clockwise from upper-left. Half-open sectors assign boundary ties clockwise.
-    const double Angle = FMath::Fmod(135.0 - FMath::RadiansToDegrees(FMath::Atan2(Direction.Y, Direction.X)) + 360.0, 360.0);
-    constexpr double BoundaryTolerance = 1.e-8; // Keep exact diagonal/axis ties stable after atan2.
-    int32 Slot = FMath::FloorToInt((Angle + 45.0 + BoundaryTolerance) / 90.0) % 4;
-    // Match mode 8's corrected upper-left/upper-right/lower-right/lower-left slots.
-    if (ResolveHeadingLeg(3 - Slot) == ExcludedLeg)
-    {
-        const double Offset = FMath::UnwindDegrees(Angle - Slot * 90.0);
-        Slot = (Slot + (Offset >= -BoundaryTolerance ? 1 : 3)) % 4;
-    }
-    return ResolveHeadingLeg(3 - Slot);
-}
-
-void UQuadFootStepComponent::HandleDirectionalSide(int32 Side, FVector2D Input, bool bPlantDown)
-{
-    if (Phase == EQuadFootPhase::Planted)
-    {
-        ActiveLegID = INDEX_NONE;
-        bControlLandingRequested = false;
-        AimInput = FVector2D::ZeroVector;
-        if (bPlantDown || bControlModeChangePending) return;
-        if (UQuadIKMathLibrary::ApplyRadialDeadZone(Input).IsNearlyZero())
-        {
-            DirectionalSelectionArmed[Side] = true;
-            return;
-        }
-        if (!DirectionalSelectionArmed[Side] || Input.SizeSquared() < FMath::Square(0.35f)) return;
-        DirectionalSelectionArmed[Side] = false;
-        const int32 Excluded = OtherSwing.Phase != EQuadFootPhase::Planted ? OtherSwing.ActiveLegID : INDEX_NONE;
-        const int32 Leg = SelectDirectionalLeg(FVector2D(Input.X, Side == 0 ? Input.Y : -Input.Y), Excluded);
-        if (!Legs.IsValidIndex(Leg) || (Interaction &&
-            (Interaction->GetGripMode(Leg) != EQuadGripMode::None || Interaction->Feet[Leg].bNeedsLanding))) return;
-        BeginFootSelection(Leg);
-    }
-    UpdateFootAimInput(FVector2D(Input.X, Side == 0 ? -Input.Y : Input.Y));
-    if (bPlantDown || bControlModeChangePending) bControlLandingRequested = true;
+    Swap(GripLandingSlot, OtherSwing.GripLandingSlot);
 }
 
 void UQuadFootStepComponent::HandleDualButtonSide(int32 Side, FVector2D Input, bool FrontDown, bool RearDown)
 {
+    DualDriveLeg[Side] = INDEX_NONE;
+    DualSelectorHeld[Side] = false;
+    const int32 PreviousSlot = DualHeldSlot[Side];
+    const FVector2D SideInput(Input.X, Side == 0 ? -Input.Y : Input.Y);
+    if (Phase == EQuadFootPhase::Planted && DualPlantLatch[Side])
+    {
+        const bool Held = (PreviousSlot == 3 || PreviousSlot == 2) ? FrontDown : RearDown;
+        if (Held)
+        {
+            DualSelectorHeld[Side] = true;
+            AimInput = FVector2D::ZeroVector;
+            return;
+        }
+        DualPlantLatch[Side] = false;
+    }
     if (Phase == EQuadFootPhase::Planted)
     {
         ActiveLegID = INDEX_NONE;
         bControlLandingRequested = false;
         DualHeldSlot[Side] = INDEX_NONE;
         AimInput = FVector2D::ZeroVector;
-        if (bControlModeChangePending || (!FrontDown && !RearDown)) return;
-        const int32 Slot = Side == 0 ? (FrontDown ? 3 : 0) : (FrontDown ? 2 : 1);
-        const int32 Leg = ResolveHeadingLeg(Slot);
-        if (OtherSwing.ActiveLegID == Leg && OtherSwing.Phase != EQuadFootPhase::Planted) return;
-        if (Interaction && (Interaction->GetGripMode(Leg) != EQuadGripMode::None || Interaction->Feet[Leg].bNeedsLanding)) return;
-        DualHeldSlot[Side] = Slot;
-        BeginFootSelection(Leg);
+        // A released/lost grip must recover even after its selector is released.
+        if (Interaction)
+        {
+            for (int32 Leg = 0; Leg < Legs.Num(); ++Leg)
+            {
+                const int32 Slot = GripSlots[Leg];
+                if (Slot == INDEX_NONE || ((Slot == 3 || Slot == 0) ? 0 : 1) != Side) continue;
+                if (Interaction->GetGripMode(Leg) == EQuadGripMode::None)
+                {
+                    GripSlots[Leg] = INDEX_NONE;
+                    if (Interaction->Feet[Leg].bNeedsLanding)
+                    {
+                        FocusedLegID = Leg;
+                        DualHeldSlot[Side] = Slot;
+                        BeginGripRecovery(Leg);
+                        break;
+                    }
+                }
+            }
+        }
+        if (Phase == EQuadFootPhase::Planted)
+        {
+            if (!FrontDown && !RearDown) return;
+            const bool PreviousHeld = PreviousSlot != INDEX_NONE
+                && ((PreviousSlot == 3 || PreviousSlot == 2) ? FrontDown : RearDown);
+            const int32 Slot = PreviousHeld ? PreviousSlot : Side == 0 ? (FrontDown ? 3 : 0) : (FrontDown ? 2 : 1);
+            int32 Leg = ResolveHeadingLeg(Slot);
+            // Preserve a grip's physical foot and selector across heading changes.
+            for (int32 Index = 0; Index < Legs.Num(); ++Index)
+                if (GripSlots[Index] == Slot && Interaction && Interaction->GetGripMode(Index) != EQuadGripMode::None)
+                    Leg = Index;
+            if (OtherSwing.ActiveLegID == Leg && OtherSwing.Phase != EQuadFootPhase::Planted) return;
+            if (Interaction && Interaction->GetGripMode(Leg) != EQuadGripMode::None)
+            {
+                if (GripSlots[Leg] != Slot) return;
+                DualHeldSlot[Side] = Slot;
+                DualSelectorHeld[Side] = true;
+                FocusedLegID = Leg;
+                UpdateFootAimInput(SideInput);
+                DualDriveLeg[Side] = Leg;
+                return;
+            }
+            DualHeldSlot[Side] = Slot;
+            BeginFootSelection(Leg);
+        }
     }
-    UpdateFootAimInput(FVector2D(Input.X, Side == 0 ? -Input.Y : Input.Y));
     const bool Held = (DualHeldSlot[Side] == 3 || DualHeldSlot[Side] == 2) ? FrontDown : RearDown;
-    if (!Held || bControlModeChangePending) bControlLandingRequested = true;
+    // A failed parking attempt must wait for deliberate input, even if a surface moves underneath.
+    if (bAwaitManualAim[Side] && !Held)
+    {
+        AimInput = FVector2D::ZeroVector;
+        return;
+    }
+    bAwaitManualAim[Side] = false;
+    UpdateFootAimInput(SideInput);
+    DualSelectorHeld[Side] = Held;
+    if (!Held)
+    {
+        bControlLandingRequested = true;
+        // Preserve the airborne foot's selector so it can be held again while correcting a failed landing.
+    }
 }
 
-void UQuadFootStepComponent::HandleDualSide(int32 Side, FVector2D Input, bool bPlantPressed)
+void UQuadFootStepComponent::BeginParking()
 {
-    if (Phase == EQuadFootPhase::Planted)
+    ParkingTime = 0.f;
+    for (int32 Side = 0; Side < 2; ++Side)
     {
-        ActiveLegID = INDEX_NONE;
-        bControlLandingRequested = false;
+        if (Side) SwapDualState();
+        bParking[Side] = Phase != EQuadFootPhase::Planted;
+        bAwaitManualAim[Side] = false;
+        DualSelectorHeld[Side] = DualPlantLatch[Side] = false;
+        DualDriveLeg[Side] = GripLandingSlot = INDEX_NONE;
         AimInput = FVector2D::ZeroVector;
-        if (bPlantPressed || bControlModeChangePending || FMath::Abs(Input.Y) < 0.35f) return;
-        const int32 Slot = Side == 0 ? (Input.Y > 0 ? 3 : 0) : (Input.Y > 0 ? 1 : 2);
-        const int32 Leg = ResolveHeadingLeg(Slot);
-        if (OtherSwing.ActiveLegID == Leg && OtherSwing.Phase != EQuadFootPhase::Planted) return;
-        if (Interaction && (Interaction->GetGripMode(Leg) != EQuadGripMode::None || Interaction->Feet[Leg].bNeedsLanding)) return;
-        BeginFootSelection(Leg);
+        bControlLandingRequested = bParking[Side];
+        if (Side) SwapDualState();
     }
-    // Once selected, both axes control this foot until the requested landing completes.
-    UpdateFootAimInput(FVector2D(Input.X, Side == 0 ? -Input.Y : Input.Y));
-    if (bPlantPressed || bControlModeChangePending) bControlLandingRequested = true;
+}
+
+void UQuadFootStepComponent::EndParking()
+{
+    bParking[0] = bParking[1] = false;
+    bControlLandingRequested = OtherSwing.bControlLandingRequested = false;
+    ConfirmRequested = OtherSwing.ConfirmRequested = false;
 }
 
 void UQuadFootStepComponent::AdvanceDualFeet(float DeltaSeconds, float LiftClearance,
@@ -1216,49 +1114,58 @@ void UQuadFootStepComponent::AdvanceDualFeet(float DeltaSeconds, float LiftClear
 {
     const APawn* Pawn = Cast<APawn>(GetOwner());
     APlayerController* PC = Pawn ? Cast<APlayerController>(Pawn->GetController()) : nullptr;
-    if (!PC || !PC->IsLocalController()) return;
+    if (!PC)
+    {
+        if ((!bParking[0] && !bParking[1]) || DeltaSeconds <= 0.f) return;
+        TGuardValue<bool> Guard(bDualAdvancing, true);
+        ParkingTime += DeltaSeconds;
+        for (int32 Side = 0; Side < 2; ++Side)
+        {
+            if (!bParking[Side]) continue;
+            if (Side) SwapDualState();
+            const bool bTriedLanding = Phase == EQuadFootPhase::Aiming || Phase == EQuadFootPhase::Lowering;
+            AdvanceSingleFoot(DeltaSeconds, LiftClearance, MoveSpeed, MinKneeBend, MaxKneeBend);
+            // Aiming after a confirm means the surface or path was rejected.
+            // Bound the attempt even when a lift route cannot make progress.
+            if (Phase == EQuadFootPhase::Planted || (bTriedLanding && Phase == EQuadFootPhase::Aiming && !CandidateValid)
+                || ParkingTime >= 3.f)
+            {
+                bParking[Side] = bControlLandingRequested = ConfirmRequested = false;
+                if (bFootAirborne && Phase != EQuadFootPhase::Planted)
+                {
+                    Phase = EQuadFootPhase::Aiming;
+                    bAwaitManualAim[Side] = true;
+                }
+            }
+            if (Side) SwapDualState();
+        }
+        return;
+    }
+    if (!PC->IsLocalController()) return;
     UpdateHeadingMapping();
-    const bool ModeDown = PC->IsInputKeyDown(EKeys::Tab) || PC->IsInputKeyDown(EKeys::Gamepad_DPad_Up);
-    if (ModeDown && !bModeButtonDown) CycleControlMode();
-    bModeButtonDown = ModeDown;
-    const bool bDirectional = ControlMode == EQuadLegControlMode::DualDirectionalSticks;
     const FVector2D Inputs[] = {
         {PC->GetInputAnalogKeyState(EKeys::Gamepad_LeftX), PC->GetInputAnalogKeyState(EKeys::Gamepad_LeftY)},
         {PC->GetInputAnalogKeyState(EKeys::Gamepad_RightX), PC->GetInputAnalogKeyState(EKeys::Gamepad_RightY)}
     };
     bDualAdvancing = true;
-    AdvanceGrips(FMath::Clamp(DeltaSeconds, 0.0f, 0.05f), MoveSpeed, MinKneeBend, MaxKneeBend);
-    if (bDirectional)
-    {
-        // Reserve both choices before advancing either foot; right wins simultaneous selection.
-        SwapDualState();
-        HandleDirectionalSide(1, Inputs[1], PC->IsInputKeyDown(EKeys::Gamepad_RightShoulder));
-        SwapDualState();
-        HandleDirectionalSide(0, Inputs[0], PC->IsInputKeyDown(EKeys::Gamepad_LeftShoulder));
-    }
+    if (Interaction)
+        for (int32 Leg = 0; Leg < Legs.Num(); ++Leg)
+            if (Interaction->Feet[Leg].bContact && !Interaction->Feet[Leg].Contact.Hit.GetComponent())
+                Interaction->LeaveContact(Leg);
     for (int32 Side = 0; Side < 2; ++Side)
     {
         if (Side == 1) SwapDualState();
-        const FVector2D Input = Inputs[Side];
-        const bool Down = PC->GetInputAnalogKeyState(Side == 0 ? EKeys::Gamepad_LeftTriggerAxis : EKeys::Gamepad_RightTriggerAxis)
+        const bool RearDown = PC->GetInputAnalogKeyState(Side == 0 ? EKeys::Gamepad_LeftTriggerAxis : EKeys::Gamepad_RightTriggerAxis)
             >= FMath::Clamp(TriggerPressThreshold, 0.01f, 1.0f);
-        if (!bDirectional)
-        {
-            if (ControlMode == EQuadLegControlMode::DualDirectButtons)
-                HandleDualButtonSide(Side, Input, PC->IsInputKeyDown(Side == 0 ? EKeys::Gamepad_LeftShoulder : EKeys::Gamepad_RightShoulder), Down);
-            else HandleDualSide(Side, Input, Down && !DualTriggerDown[Side]);
-        }
-        DualTriggerDown[Side] = Down;
+        HandleDualButtonSide(Side, Inputs[Side],
+            PC->IsInputKeyDown(Side == 0 ? EKeys::Gamepad_LeftShoulder : EKeys::Gamepad_RightShoulder), RearDown);
+        if (PC->WasInputKeyJustPressed(Side == 0 ? EKeys::Gamepad_LeftThumbstick : EKeys::Gamepad_RightThumbstick))
+            ToggleSideGrip(Side, MinKneeBend, MaxKneeBend);
+        AdvanceGrips(FMath::Clamp(DeltaSeconds, 0.0f, 0.05f), MoveSpeed, MinKneeBend, MaxKneeBend, Side);
         AdvanceSingleFoot(DeltaSeconds, LiftClearance, MoveSpeed, MinKneeBend, MaxKneeBend);
         if (Side == 1) SwapDualState();
     }
     bDualAdvancing = false;
-    if (bControlModeChangePending && Phase == EQuadFootPhase::Planted && OtherSwing.Phase == EQuadFootPhase::Planted)
-    {
-        ActiveLegID = INDEX_NONE;
-        OtherSwing = FIndependentSwing();
-        ProcessControlRequests();
-    }
     if (bShowControlMode && GEngine)
         GEngine->AddOnScreenDebugMessage(reinterpret_cast<uint64>(this), 0.1f, FColor::Cyan, GetControlModeLabel());
 }
@@ -1267,9 +1174,7 @@ void UQuadFootStepComponent::AdvanceFootStep(const float DeltaSeconds, const flo
     const float MoveSpeed, const float MinKneeBend, const float MaxKneeBend)
 {
     if (!Mesh || Legs.IsEmpty() || (Interaction && Interaction->bDispatching)) return;
-    if (IsDualMode())
-        AdvanceDualFeet(DeltaSeconds, LiftClearance, MoveSpeed, MinKneeBend, MaxKneeBend);
-    else AdvanceSingleFoot(DeltaSeconds, LiftClearance, MoveSpeed, MinKneeBend, MaxKneeBend);
+    AdvanceDualFeet(DeltaSeconds, LiftClearance, MoveSpeed, MinKneeBend, MaxKneeBend);
 }
 
 void UQuadFootStepComponent::AdvanceSingleFoot(const float DeltaSeconds, const float LiftClearance,
@@ -1279,7 +1184,7 @@ void UQuadFootStepComponent::AdvanceSingleFoot(const float DeltaSeconds, const f
 	{
 		return;
 	}
-	if (!bDualAdvancing) { PollControlInput(); ProcessControlRequests(); }
+	if (!bDualAdvancing) ProcessControlRequests();
 	if (Phase == EQuadFootPhase::PreparingLift
 		&& !Mesh->GetComponentLocation().Equals(PreparedBodyPose.GetLocation(), 0.1))
 	{
@@ -1554,6 +1459,7 @@ void UQuadFootStepComponent::AdvanceSubstep(const float DeltaSeconds, const floa
 
 	if (!RefreshLandingSurface(Leg))
 	{
+        GripLandingSlot = INDEX_NONE;
 		CandidateValid = false;
 		Phase = EQuadFootPhase::Aiming;
 		return;
@@ -1570,6 +1476,7 @@ void UQuadFootStepComponent::AdvanceSubstep(const float DeltaSeconds, const floa
 	Next.SetLocation(NextSole - Next.TransformVector(Leg.LocalSole));
 	if (!Advance(Next, Normal))
 	{
+        GripLandingSlot = INDEX_NONE;
 		CandidateValid = false;
 		Phase = EQuadFootPhase::Aiming;
 		return;
@@ -1591,17 +1498,33 @@ void UQuadFootStepComponent::AdvanceSubstep(const float DeltaSeconds, const floa
 		bFootAirborne = false;
 		BodyPreparationOffset = FVector::ZeroVector;
 		CandidateValid = false;
-		if (Interaction)
-		{
-			Interaction->CommitContact(LandedLeg, Leg.LastConfirmedHit);
-		}
+        if (Interaction)
+            Interaction->CommitContact(LandedLeg, Leg.LastConfirmedHit);
+        if (GripLandingSlot != INDEX_NONE)
+        {
+            const int32 Slot = GripLandingSlot;
+            const int32 Side = (Slot == 3 || Slot == 0) ? 0 : 1;
+            if (Interaction)
+                Interaction->BeginGrip(LandedLeg, Leg.Planted, *Mesh);
+            if (Interaction && Interaction->GetGripMode(LandedLeg) != EQuadGripMode::None)
+            {
+                GripSlots[LandedLeg] = Slot;
+                DualDriveLeg[Side] = DualSelectorHeld[Side] ? LandedLeg : INDEX_NONE;
+            }
+            else
+            {
+                // A held selector must not immediately lift the foot again.
+                DualPlantLatch[Side] = DualSelectorHeld[Side];
+            }
+        }
+        GripLandingSlot = INDEX_NONE;
 	}
 }
 
 void UQuadFootStepComponent::GetLegPose(const int32 LegID, FTransform& Target, FVector& Contact,
 	FVector& Normal, float& Weight, bool& IsControlling) const
 {
-	    if (IsDualMode() && LegID == OtherSwing.ActiveLegID && OtherSwing.Phase != EQuadFootPhase::Planted)
+	    if (LegID == OtherSwing.ActiveLegID && OtherSwing.Phase != EQuadFootPhase::Planted)
     {
         const FLeg& Leg = Legs[LegID];
         Target = OtherSwing.bFootAirborne ? OtherSwing.SwingPose : Leg.Planted;
@@ -1610,7 +1533,8 @@ void UQuadFootStepComponent::GetLegPose(const int32 LegID, FTransform& Target, F
         IsControlling = true;
         return;
     }
-    IsControlling = Legs.IsValidIndex(LegID) && LegID == GetActiveLegID();
+    IsControlling = Legs.IsValidIndex(LegID) && (LegID == ActiveLegID
+        || LegID == DualDriveLeg[0] || LegID == DualDriveLeg[1]);
 	Weight = 0.0f;
 	Target = FTransform::Identity;
 	Contact = FVector::ZeroVector;
@@ -1645,6 +1569,8 @@ bool UQuadFootStepComponent::BuildMode8BodyTarget(const FTransform& Current, FTr
         else if (RightAir)
             Point += FVector::VectorPlaneProject(OtherSwing.SwingPose.TransformPosition(Leg.LocalSole) - OtherSwing.BodyFollowStartSole, OtherSwing.LiftNormal)
                 + OtherSwing.LiftNormal * OtherSwing.TerrainBodyHeight;
+        else if (Interaction && (Interaction->GetGripMode(Index) != EQuadGripMode::None || Interaction->Feet[Index].bNeedsLanding))
+            Point = Interaction->Feet[Index].GripTarget.TransformPosition(Leg.LocalSole);
         // Contact normals are the orientation hint; terrain heights determine the fitted tilt.
         SupportUp += Leg.Normal;
         Points.Add(Point);
@@ -1682,41 +1608,17 @@ FTransform UQuadFootStepComponent::ResolveFootBodyPose(const FTransform& Support
 	}
 
 	const FTransform Current = Mesh->GetComponentTransform();
-    const bool bContinuousFollow = ControlMode == EQuadLegControlMode::DualDirectButtons
-        || ControlMode == EQuadLegControlMode::DualDirectionalSticks;
-    if (IsDualMode())
-    {
-        if (Phase == EQuadFootPhase::PreparingLift) return PreparedBodyPose;
-        if (OtherSwing.Phase == EQuadFootPhase::PreparingLift) return OtherSwing.PreparedBodyPose;
-        if (!bContinuousFollow && ((bFootAirborne && OtherSwing.bFootAirborne) || OtherSwing.Phase == EQuadFootPhase::Raising || OtherSwing.Phase == EQuadFootPhase::Returning)) return Current;
-    }
-    if (Phase == EQuadFootPhase::PreparingLift)
-	{
-		return PreparedBodyPose;
-	}
-	if (!bContinuousFollow && (Phase == EQuadFootPhase::Raising || Phase == EQuadFootPhase::Returning))
-	{
-		return Current;
-	}
-	FTransform Desired = SupportPose;
-    if (bContinuousFollow && !BuildMode8BodyTarget(Current, Desired)) return Current;
-	Desired.SetScale3D(Current.GetScale3D());
-	const bool bSwinging = bFootAirborne && Legs.IsValidIndex(ActiveLegID);
-	if (bSwinging && !bContinuousFollow)
-	{
-		const FLeg& SwingLeg = Legs[ActiveLegID];
-		const FVector Sole = SwingPose.TransformPosition(SwingLeg.LocalSole);
-		// Follow the swing foot's planar movement without using its lift as a support height.
-		Desired.AddToTranslation(BodyPreparationOffset
-			+ FVector::VectorPlaneProject(Sole - AimStartSole, LiftNormal) / Legs.Num());
-	}
+    if (Phase == EQuadFootPhase::PreparingLift) return PreparedBodyPose;
+    if (OtherSwing.Phase == EQuadFootPhase::PreparingLift) return OtherSwing.PreparedBodyPose;
+    FTransform Desired;
+    if (!BuildMode8BodyTarget(Current, Desired)) return Current;
+    Desired.SetScale3D(Current.GetScale3D());
 
 	float Alpha = 1.0f - FMath::Exp(-10.0f * GetWorld()->GetDeltaSeconds());
 	for (int32 Attempt = 0; Attempt < 6; ++Attempt, Alpha *= 0.5f)
 	{
 		FTransform Next;
 		Next.Blend(Current, Desired, Alpha);
-        if (bContinuousFollow)
         {
             const FVector PelvisLocal = Mesh->GetComponentTransform().InverseTransformPosition(Mesh->GetSocketLocation(PelvisSocket));
             const FCollisionQueryParams Query(SCENE_QUERY_STAT(QuadDualBodyFollow), false, GetOwner());

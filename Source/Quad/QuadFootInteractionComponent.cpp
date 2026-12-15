@@ -21,13 +21,7 @@ namespace
 
 void UQuadFootInteractionComponent::ToggleGripFor(AActor* Quad)
 {
-	if (IsValid(Quad))
-	{
-		if (UQuadFootStepComponent* Steps = Quad->FindComponentByClass<UQuadFootStepComponent>())
-		{
-			Steps->ToggleFocusedGrip();
-		}
-	}
+	// Compatibility node for old Y/Triangle bindings. Mode 8 polls L3/R3 directly.
 }
 
 EQuadGripMode UQuadFootInteractionComponent::GetGripMode(const int32 LegID) const
@@ -90,7 +84,7 @@ void UQuadFootInteractionComponent::BeginGrip(const int32 LegID, const FTransfor
 {
 	FFoot& Foot = Feet[LegID];
 	UObject* Receiver = Foot.ContactReceiver.Get();
-	if (!Foot.bContact || !Receiver)
+	if (Foot.GripMode != EQuadGripMode::None || !Foot.bContact || !Receiver)
 	{
 		return;
 	}
@@ -103,8 +97,9 @@ void UQuadFootInteractionComponent::BeginGrip(const int32 LegID, const FTransfor
 	}
 
 	TGuardValue<bool> DispatchGuard(bDispatching, true);
+	const FQuadFootContact Contact = Foot.Contact;
 	const int32 ID = ++NextGripID;
-	const FQuadGrip Result = IQuadFootInteractable::Execute_TryBeginGrip(Receiver, Foot.Contact, ID);
+	const FQuadGrip Result = IQuadFootInteractable::Execute_TryBeginGrip(Receiver, Contact, ID);
 	if (Result.Mode == EQuadGripMode::None || !IsValid(Receiver))
 	{
 		return;
@@ -112,13 +107,13 @@ void UQuadFootInteractionComponent::BeginGrip(const int32 LegID, const FTransfor
 	if ((Result.Mode == EQuadGripMode::Anchored && !IsValid(Result.Anchor))
 		|| (Result.Mode == EQuadGripMode::Carrying && !IsValid(Result.CarryBody)))
 	{
-		IQuadFootInteractable::Execute_EndGrip(Receiver, Foot.Contact, ID, EQuadGripEndReason::TargetLost);
+		IQuadFootInteractable::Execute_EndGrip(Receiver, Contact, ID, EQuadGripEndReason::TargetLost);
 		return;
 	}
 
 	Foot.GripMode = Result.Mode;
 	Foot.GripID = ID;
-	Foot.GripContact = Foot.Contact;
+	Foot.GripContact = Contact;
 	Foot.GripReceiver = Receiver;
 	Foot.Anchor = Result.Anchor;
 	Foot.CarryBody = Result.CarryBody;

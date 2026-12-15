@@ -50,7 +50,7 @@ bool FQuadTerrainRecoveryTest::RunTest(const FString& Parameters)
     };
     auto Advance = [&](int32 Count, float MaxBend = 145.0f)
     {
-        for (int32 Frame = 0; Frame < Count; ++Frame) Step->AdvanceFootStep(1.0f / 60.0f, 30, 150, 3, MaxBend);
+        for (int32 Frame = 0; Frame < Count; ++Frame) Step->AdvanceSingleFoot(1.0f / 60.0f, 30, 150, 3, MaxBend);
     };
     auto FootPose = [&](int32 Leg)
     {
@@ -82,13 +82,13 @@ bool FQuadTerrainRecoveryTest::RunTest(const FString& Parameters)
         const FVector Facing = (Pose.GetLocation() - Hip).GetSafeNormal();
         Mesh->AddWorldOffset(Facing * (FVector::Distance(Pose.GetLocation(), Hip) - Wanted));
         if (Case == 2) Block(Contact + Normal * 5, FVector(330, 330, 4));
-        Step->RequestFootSelection(Leg);
+        Step->BeginFootSelection(Leg);
         Advance(140, 90);
         if (Case == 2)
         {
             TestTrue(TEXT("Blocked recovery stays at the original contact"), Step->Phase == EQuadFootPhase::Planted
                 && FootPose(Leg).GetLocation().Equals(Pose.GetLocation(), 0.01));
-            Step->ConfirmFootPlacement();
+            Step->ConfirmFootPlacementInternal();
             TestEqual(TEXT("Blocked lift can be cancelled"), Step->GetActiveLegID(), INDEX_NONE);
             continue;
         }
@@ -102,15 +102,15 @@ bool FQuadTerrainRecoveryTest::RunTest(const FString& Parameters)
             Step->LiftDiagnostic.Contains(TEXT("recovery toward reference stance")));
         for (FVector2D Input : {FVector2D(.3, 0), FVector2D(-.3, 0), FVector2D(0, .3), FVector2D(0, -.3)})
         {
-            Step->SetFootAimInput(Input);
+            Step->UpdateFootAimInput(Input);
             Advance(6, 90);
             if (FVector::Distance(FootPose(Leg).GetLocation(), Recovered.GetLocation()) > 2) break;
         }
         TestTrue(*FString::Printf(TEXT("%s recovered leg can still move"), *Name),
             FVector::Distance(FootPose(Leg).GetLocation(), Recovered.GetLocation()) > 2);
-        Step->SetFootAimInput(FVector2D::ZeroVector);
+        Step->UpdateFootAimInput(FVector2D::ZeroVector);
         Advance(3, 90);
-        Step->ConfirmFootPlacement();
+        Step->ConfirmFootPlacementInternal();
         Advance(100, 90);
         TestEqual(*FString::Printf(TEXT("%s recovered leg lands"), *Name), Step->GetActiveLegID(), INDEX_NONE);
     }
@@ -147,18 +147,18 @@ bool FQuadTerrainRecoveryTest::RunTest(const FString& Parameters)
         FVector U, V;
         UQuadIKMathLibrary::BuildSurfaceBasis(Normal, View.GetUnitAxis(EAxis::Y), View.GetUnitAxis(EAxis::Z), Mesh->GetRightVector(), U, V);
         const FVector2D Stick(FVector::DotProduct(Direction, U) * .7, -FVector::DotProduct(Direction, V) * .7);
-        Step->RequestFootSelection(Leg);
+        Step->BeginFootSelection(Leg);
         Advance(60);
         auto AimTo = [&](double Target, bool Forward)
         {
-            Step->SetFootAimInput(Forward ? Stick : -Stick);
+            Step->UpdateFootAimInput(Forward ? Stick : -Stick);
             for (int32 Frame = 0; Frame < 240; ++Frame)
             {
                 const double Travel = FVector::DotProduct(Sole() - Anchor, Direction);
                 if (Forward ? Travel >= Target : Travel <= Target) break;
                 Advance(1);
             }
-            Step->SetFootAimInput(FVector2D::ZeroVector);
+            Step->UpdateFootAimInput(FVector2D::ZeroVector);
             Advance(3);
         };
         if (Spacing > 0)
@@ -166,7 +166,7 @@ bool FQuadTerrainRecoveryTest::RunTest(const FString& Parameters)
             AimTo(50, true);
             TestTrue(TEXT("Foot can move into the unsupported gap"), FVector::DotProduct(Sole() - Anchor, Direction) >= 49);
             TestFalse(TEXT("Gap has no valid landing candidate"), Step->CandidateValid);
-            Step->ConfirmFootPlacement();
+            Step->ConfirmFootPlacementInternal();
             Advance(20);
             TestEqual(TEXT("Landing over empty space is rejected"), Step->GetActiveLegID(), Leg);
         }
@@ -182,7 +182,7 @@ bool FQuadTerrainRecoveryTest::RunTest(const FString& Parameters)
                 FVector::DotProduct(Sole() - Anchor, Direction) >= 27 + Spacing + 22);
             TestTrue(TEXT("Destination support becomes a valid landing"), Step->CandidateValid);
         }
-        Step->ConfirmFootPlacement();
+        Step->ConfirmFootPlacementInternal();
         Advance(100);
         TestEqual(TEXT("Foot lands on real support after traversal"), Step->GetActiveLegID(), INDEX_NONE);
         Step->GetLegPose(Leg, Pose, Contact, Normal, Weight, Controlling);
@@ -191,20 +191,20 @@ bool FQuadTerrainRecoveryTest::RunTest(const FString& Parameters)
 
         if (Case == 0 || Case == 2)
         {
-            // Exercise the real mode9 frame loop, including torso fitting and its safety clamps.
+            // Exercise the real Mode 8 frame loop, including torso fitting and its safety clamps.
             Mesh->SetWorldTransform(Transform);
             Step->InitializeFootSteps(Mesh);
-            Step->ControlMode = EQuadLegControlMode::DualDirectionalSticks;
+            Step->ControlMode = EQuadLegControlMode::DualDirectButtons;
             Step->bShowControlMode = false;
             PC->PlayerInput = NewObject<UEnhancedPlayerInput>(PC);
-            FVector2D LeftStick = FVector2D::ZeroVector;
+            FVector2D RightStick = FVector2D::ZeroVector;
             const FKey Keys[] = {EKeys::Gamepad_LeftX, EKeys::Gamepad_LeftY, EKeys::Gamepad_RightX, EKeys::Gamepad_RightY};
             const TArray<UInputComponent*> EmptyStack;
             auto BodyFrames = [&](int32 Count)
             {
                 for (int32 Frame = 0; Frame < Count; ++Frame)
                 {
-                    const double Values[] = {LeftStick.X, LeftStick.Y, 0, 0};
+                    const double Values[] = {0, 0, RightStick.X, RightStick.Y};
                     for (int32 i = 0; i < 4; ++i) PC->InputKey(FInputKeyParams(Keys[i], Values[i], 1.0f / 60.0f, 1));
                     PC->PlayerInput->ProcessInputStack(EmptyStack, 1.0f / 60.0f, false);
                     Step->AdvanceFootStep(1.0f / 60.0f, 30, 150, 3, 145);
@@ -213,29 +213,31 @@ bool FQuadTerrainRecoveryTest::RunTest(const FString& Parameters)
             };
             BodyFrames(1);
             const FVector BodyStart = Mesh->GetComponentLocation();
-            LeftStick = FVector2D(.8, .8);
+            PC->InputKey(FInputKeyParams(EKeys::Gamepad_RightShoulder, IE_Pressed, 1.0));
             BodyFrames(1);
-            TestEqual(TEXT("Mode9 selects the fixture's traversing leg"), Step->GetActiveLegID(), Leg);
-            LeftStick = FVector2D::ZeroVector;
+            FTransform SelectedPose; FVector SelectedContact, SelectedNormal; float SelectedWeight; bool Selected;
+            Step->GetLegPose(Leg, SelectedPose, SelectedContact, SelectedNormal, SelectedWeight, Selected);
+            TestTrue(TEXT("Mode 8 selects the fixture's traversing leg"), Selected);
+            RightStick = FVector2D::ZeroVector;
             BodyFrames(80);
-            LeftStick = FVector2D(Stick.X, -Stick.Y);
+            RightStick = Stick;
             for (int32 Frame = 0; Frame < 300; ++Frame)
             {
                 if (FVector::DotProduct(Sole() - Anchor, Direction) >= 28 + Spacing + 22) break;
                 BodyFrames(1);
             }
-            LeftStick = FVector2D::ZeroVector;
+            RightStick = FVector2D::ZeroVector;
             BodyFrames(3);
-            TestTrue(*FString::Printf(TEXT("Mode9 reaches the %g cm terrain with the torso following"), Height),
+            TestTrue(*FString::Printf(TEXT("Mode 8 reaches the %g cm terrain with the torso following"), Height),
                 FVector::DotProduct(Sole() - Anchor, Direction) >= 27 + Spacing + 22);
             const double BeforeLandingHeight = FVector::DotProduct(Mesh->GetComponentLocation() - BodyStart, SurfaceNormal);
-            if (Case == 0) TestTrue(TEXT("Mode9 raises its torso before the high foot lands"), BeforeLandingHeight > 5);
-            PC->InputKey(FInputKeyParams(EKeys::Gamepad_LeftShoulder, IE_Pressed, 1.0));
+            if (Case == 0) TestTrue(TEXT("Mode 8 raises its torso before the high foot lands"), BeforeLandingHeight > 5);
+            PC->InputKey(FInputKeyParams(EKeys::Gamepad_RightShoulder, IE_Released, 0.0));
             BodyFrames(120);
-            TestTrue(TEXT("Mode9 terrain crossing lands with body constraints enabled"), Step->Phase == EQuadFootPhase::Planted);
+            TestTrue(TEXT("Mode 8 terrain crossing lands with body constraints enabled"), Step->OtherSwing.Phase == EQuadFootPhase::Planted);
             const double BodyHeight = FVector::DotProduct(Mesh->GetComponentLocation() - BodyStart, SurfaceNormal);
-            TestTrue(TEXT("Mode9 torso follows the sign of the terrain height"), Height > 0 ? BodyHeight > 5 : BodyHeight < -5);
-            TestTrue(TEXT("Mode9 adapts torso tilt on staggered parallel supports"),
+            TestTrue(TEXT("Mode 8 torso follows the sign of the terrain height"), Height > 0 ? BodyHeight > 5 : BodyHeight < -5);
+            TestTrue(TEXT("Mode 8 adapts torso tilt on staggered parallel supports"),
                 FVector::DotProduct(Mesh->GetUpVector(), SurfaceNormal) < .999);
         }
     }

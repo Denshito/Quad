@@ -48,7 +48,7 @@ void AQuadPressurePlate::BeginPlay()
 
 void AQuadPressurePlate::UpdateDebugLabel() const
 {
-	SetDebugLabel(DebugLabel, Pressed ? TEXT("PRESSURE PLATE\nTRIGGERED") : TEXT("PRESSURE PLATE\nREADY - RB TO LAND"),
+	SetDebugLabel(DebugLabel, Pressed ? TEXT("PRESSURE PLATE\nTRIGGERED") : TEXT("PRESSURE PLATE\nREADY - RELEASE SELECTOR TO LAND"),
 		Pressed ? FColor::Green : FColor::White);
 }
 
@@ -174,7 +174,7 @@ void AQuadFootMechanism::UpdateDebugLabel() const
 	if (Kind == EQuadMechanismKind::Detachable)
 	{
 		const FString Status = Detached ? (bHeld ? TEXT("CARRYING") : TEXT("DETACHED"))
-			: bHeld ? FString::Printf(TEXT("SHAKE  %d/3"), Reversals) : TEXT("Y / TRIANGLE TO GRIP");
+			: bHeld ? FString::Printf(TEXT("SHAKE  %d/3"), Reversals) : TEXT("SELECTOR + L3/R3: LAND AND GRIP");
 		SetDebugLabel(DebugLabel, TEXT("BREAKAWAY PICKUP\n") + Status,
 			Detached ? FColor::Green : bHeld ? FColor::Yellow : FColor::White);
 		return;

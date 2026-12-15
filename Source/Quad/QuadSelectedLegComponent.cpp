@@ -101,10 +101,6 @@ void UQuadSelectedLegComponent::TickComponent(float DeltaTime, ELevelTick TickTy
     {
         FTransform Target; FVector Contact, Normal; float Weight; bool Selected;
         FootStep->GetLegPose(Index, Target, Contact, Normal, Weight, Selected);
-        // Preserve single-leg highlighting in the original control modes.
-        if (FootStep->ControlMode != EQuadLegControlMode::DualDirectButtons
-            && FootStep->ControlMode != EQuadLegControlMode::DualDirectionalSticks)
-            Selected = Index == FootStep->GetActiveLegID();
         if (!Selected) continue;
         const FLegSockets& Sockets = LegSockets[Index];
         if (!Mesh->DoesSocketExist(Sockets.Hip) || !Mesh->DoesSocketExist(Sockets.Knee) || !Mesh->DoesSocketExist(Sockets.Foot)) continue;

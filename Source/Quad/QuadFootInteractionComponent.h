@@ -40,6 +40,7 @@ protected:
 private:
 	friend class UQuadFootStepComponent;
 	friend class FQuadLegControlsTest;
+	friend class FQuadGripControlsTest;
 
 	struct FFoot
 	{

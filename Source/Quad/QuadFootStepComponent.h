@@ -10,15 +10,10 @@ class UQuadFootInteractionComponent;
 UENUM(BlueprintType)
 enum class EQuadLegControlMode : uint8
 {
-	LeftStick,
-	DirectButtons,
-	Sequential,
-	AlternatingSticks,
-	AlternatingTriggers,
-	HeadingRelativeTriggers,
-	DualStickSelect,
-	DualDirectButtons,
-	DualDirectionalSticks
+	// Reflection requires a zero entry; this is not a selectable control scheme.
+	None = 0 UMETA(Hidden),
+	// Preserve the serialized value used by existing Mode 8 assets.
+	DualDirectButtons = 7
 };
 
 UENUM(BlueprintType)
@@ -38,36 +33,34 @@ class QUAD_API UQuadFootStepComponent : public UActorComponent
 	GENERATED_BODY()
 
 public:
+	virtual void BeginPlay() override;
+	// Continue only the swings that were active at the moment of handoff.
+	void BeginParking();
+	void EndParking();
 	UFUNCTION(BlueprintCallable, Category="Quad|Foot Step")
 	bool InitializeFootSteps(USkeletalMeshComponent* SkeletalMesh);
 
-	UFUNCTION(BlueprintCallable, Category="Quad|Foot Step")
+	UFUNCTION(BlueprintCallable, Category="Quad|Foot Step", meta=(DeprecatedFunction, DeprecationMessage="Mode 8 reads both sticks and shoulder buttons directly; this legacy node does nothing."))
 	void RequestFootSelection(int32 RequestedID);
 
-	UFUNCTION(BlueprintCallable, Category="Quad|Foot Step")
+	UFUNCTION(BlueprintCallable, Category="Quad|Foot Step", meta=(DeprecatedFunction, DeprecationMessage="Mode 8 reads both sticks and shoulder buttons directly; this legacy node does nothing."))
 	void SetFootAimInput(FVector2D Input);
 
-	UFUNCTION(BlueprintCallable, Category="Quad|Foot Step")
+	UFUNCTION(BlueprintCallable, Category="Quad|Foot Step", meta=(DeprecatedFunction, DeprecationMessage="Mode 8 reads both sticks and shoulder buttons directly; this legacy node does nothing."))
 	void ConfirmFootPlacement();
 
-	UFUNCTION(BlueprintCallable, Category="Quad|Controls")
+	UFUNCTION(BlueprintCallable, Category="Quad|Controls", meta=(DeprecatedFunction, DeprecationMessage="Mode 8 reads both sticks and shoulder buttons directly; this legacy node does nothing."))
 	void CycleControlMode();
 
-	// Leg IDs match the existing pose arrays: LU=0, LD=1, RD=2, RU=3.
-	UFUNCTION(BlueprintCallable, Category="Quad|Controls")
+	UFUNCTION(BlueprintCallable, Category="Quad|Controls", meta=(DeprecatedFunction, DeprecationMessage="Mode 8 reads shoulder buttons directly; this legacy node does nothing."))
 	void HandleLegControlButton(int32 LegID, bool bPressed);
 
 	UFUNCTION(BlueprintPure, Category="Quad|Controls")
 	FString GetControlModeLabel() const;
 
 	UPROPERTY(BlueprintReadOnly, Category="Quad|Controls")
-	EQuadLegControlMode ControlMode = EQuadLegControlMode::LeftStick;
+	EQuadLegControlMode ControlMode = EQuadLegControlMode::DualDirectButtons;
 
-	UPROPERTY(BlueprintReadOnly, Category="Quad|Controls")
-	EQuadLegControlMode PendingControlMode = EQuadLegControlMode::LeftStick;
-
-	UPROPERTY(BlueprintReadOnly, Category="Quad|Controls")
-	bool bControlModeChangePending = false;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Quad|Controls", meta=(ClampMin="0.01", ClampMax="1.0"))
 	float TriggerPressThreshold = 0.2f;
@@ -104,6 +97,7 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Quad|Foot Step", meta=(ClampMin="1"))
 	float ProbeDistance = 60.0f;
 
+
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Quad|Foot Step", meta=(ClampMin="1"))
 	float TerrainProbeRise = 150.0f;
 
@@ -112,8 +106,9 @@ public:
 
 private:
 	friend class FQuadLegControlsTest;
+	friend class FQuadTerrainRecoveryTest;
+	friend class FQuadGripControlsTest;
 
-	void PollControlInput();
     static int32 HeadingQuarter(float Degrees);
     int32 ResolveHeadingLeg(int32 LogicalSlot) const;
     void UpdateHeadingMapping();
@@ -121,21 +116,12 @@ private:
     FVector InitialHeading = FVector::ForwardVector;
     FVector InitialHeadingUp = FVector::UpVector;
     int32 HeadingTurn = 0;
-    int32 NextHeadingSlot[2] = {0, 1};
-    int32 ControllingSide = INDEX_NONE;
 	void UpdateFootAimInput(FVector2D Input);
-	bool StickButtonsDown[2] = {};
-	int32 NextSideLeg[2] = {3, 0};
-	int32 HeldStickSide = INDEX_NONE;
 	void ProcessControlRequests();
 	void BeginFootSelection(int32 RequestedID);
 	void ConfirmFootPlacementInternal();
-	int32 PendingLegID = INDEX_NONE;
-	int32 DirectControlLegID = INDEX_NONE;
-	int32 LastControlledLegID = 0;
 	bool bControlLandingRequested = false;
-	bool LegButtonsDown[4] = {};
-	bool bModeButtonDown = false;
+	int32 GripLandingSlot = INDEX_NONE;
 
 	struct FLeg
 	{
@@ -222,26 +208,29 @@ private:
  bool CandidateValid = false;
  FString LiftDiagnostic;
  bool bControlLandingRequested = false;
+ int32 GripLandingSlot = INDEX_NONE;
  };
  FIndependentSwing OtherSwing;
+	bool bParking[2] = {};
+	bool bAwaitManualAim[2] = {};
+	float ParkingTime = 0.f;
  bool bDualAdvancing = false;
- bool DualTriggerDown[2] = {};
  void SwapDualState();
  void AdvanceSingleFoot(float DeltaSeconds, float LiftClearance, float MoveSpeed, float MinKneeBend, float MaxKneeBend);
  void AdvanceDualFeet(float DeltaSeconds, float LiftClearance, float MoveSpeed, float MinKneeBend, float MaxKneeBend);
- bool IsDualMode() const;
  bool BuildMode8BodyTarget(const FTransform& Current, FTransform& Target) const;
  mutable bool bMode8BodyCalibrated = false;
  mutable FVector Mode8BodyOffset = FVector::ZeroVector;
  void HandleDualButtonSide(int32 Side, FVector2D Input, bool FrontDown, bool RearDown);
  int32 DualHeldSlot[2] = {INDEX_NONE, INDEX_NONE};
- void HandleDualSide(int32 Side, FVector2D Input, bool bPlantPressed);
- int32 SelectDirectionalLeg(FVector2D Direction, int32 ExcludedLeg) const;
- void HandleDirectionalSide(int32 Side, FVector2D Input, bool bPlantDown);
- bool DirectionalSelectionArmed[2] = {};
+ int32 GripSlots[4] = {INDEX_NONE, INDEX_NONE, INDEX_NONE, INDEX_NONE};
+ int32 DualDriveLeg[2] = {INDEX_NONE, INDEX_NONE};
+ bool DualSelectorHeld[2] = {false, false};
+ bool DualPlantLatch[2] = {false, false};
+ void ToggleSideGrip(int32 Side, float MinBend, float MaxBend);
 
 	FVector GetAimVelocity(const FVector& Normal, float MoveSpeed) const;
-	void AdvanceGrips(float DeltaSeconds, float MoveSpeed, float MinBend, float MaxBend);
+	void AdvanceGrips(float DeltaSeconds, float MoveSpeed, float MinBend, float MaxBend, int32 Side = INDEX_NONE);
 	void BeginGripRecovery(int32 LegID);
 	void BeginLowering();
 	bool RefreshLandingSurface(const FLeg& Leg);

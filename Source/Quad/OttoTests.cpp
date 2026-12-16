@@ -1,7 +1,11 @@
 #if WITH_EDITOR && WITH_DEV_AUTOMATION_TESTS
 #include "OttoCharacter.h"
+#include "QuadDeckComponent.h"
 #include "QuadFootStepComponent.h"
 #include "Components/BoxComponent.h"
+#include "Camera/CameraActor.h"
+#include "Camera/CameraComponent.h"
+#include "Camera/PlayerCameraManager.h"
 #include "Components/CapsuleComponent.h"
 #include "Editor.h"
 #include "EngineUtils.h"
@@ -45,6 +49,8 @@ public:
         const FVector Here = Otto->GetActorLocation();
         const FVector Velocity = Otto->GetVelocity();
         auto* Visual = Otto->GetSprite();
+        if (Stage==51 && PC->GetPawn()==Otto && World->GetTimeSeconds()-BlendStart<1.1)
+            return false;
         if (Stage != 15 || World->GetTimeSeconds() >= AxisEnd)
             Test.AddInfo(FString::Printf(TEXT("Stage %d: %s, v=%s, %s, pawn=%s"), Stage, *Here.ToString(),
             *Velocity.ToString(), *GetNameSafe(Visual->GetFlipbook()), *GetNameSafe(PC->GetPawn())));
@@ -58,18 +64,40 @@ public:
                 Test.AddError(TEXT("Default pawn must be the mech"));
                 return true;
             }
+            if (!Test.TestEqual(TEXT("All four legs initialized on split mesh"),
+                Robot->FindComponentByClass<UQuadFootStepComponent>()->GetNominalContacts().Num(),4)) return true;
+            if (!Robot->FindComponentByClass<UQuadDeckComponent>()->IsStationary())
+            {
+                if (World->GetTimeSeconds()>4)
+                {
+                    Test.AddError(TEXT("Mech failed to settle after initialization"));
+                    return true;
+                }
+                Stage = 0;
+                break;
+            }
+            SpawnPoint = Here;
+            Test.TestTrue(TEXT("Pilot stowed at start"),Otto->IsHidden());
+            if (!Test.TestNotNull(TEXT("Installed deck"),Robot->FindComponentByClass<UQuadDeckComponent>())) return true;
             Stage = 30;
+            Next += 1.6;
             Key(EKeys::Tab, true);
             break;
         case 30:
         {
             Key(EKeys::Tab,false);
+            auto* Deck = Robot->FindComponentByClass<UQuadDeckComponent>();
+            if (!Test.TestTrue(TEXT("Deployed and standing"), Deck && Deck->IsOccupiedBy(Otto) && PC->GetPawn()==Otto)) return true;
+            Test.AddInfo(FString::Printf(TEXT("Deck floor %s, half-height %.2f radius %.2f"),
+                *Otto->GetMovementBase()->GetComponentTransform().ToString(),Otto->GetCapsuleComponent()->GetScaledCapsuleHalfHeight(),Otto->GetCapsuleComponent()->GetScaledCapsuleRadius()));
+            if (FApp::CanEverRender()) FScreenshotRequest::RequestScreenshot(FPaths::ProjectSavedDir()/TEXT("OttoWork/Deck.png"),false,false);
             Test.TestTrue(TEXT("Otto supports moving platforms"), Otto->GetCharacterMovement()->IsA<UOttoMovementComponent>());
             TInlineComponentArray<UBoxComponent*> Boxes(Robot.Get());
             int32 Count = 0;
             for (auto* Box : Boxes)
             {
                 if (!Box->ComponentHasTag(TEXT("QuadWalkable"))) continue;
+                if (Box==Otto->GetMovementBase()) { Platform=Box; continue; }
                 ++Count;
                 Test.TestTrue(TEXT("Only blocks pawn sweeps"), Box->GetCollisionResponseToChannel(ECC_Pawn)==ECR_Block
                     && Box->GetCollisionResponseToChannel(ECC_Visibility)==ECR_Ignore);
@@ -83,6 +111,104 @@ public:
             }
             Test.TestEqual(TEXT("Four body and twelve limb boxes"), Count, 16);
             if (!Cabin.IsValid() || !Foot.IsValid()) return true;
+            Origin = Here;
+            Key(EKeys::D,true);
+            Stage = 48;
+            break;
+        }
+        case 48:
+            Key(EKeys::D,false);
+            Test.TestTrue(TEXT("Walk across deck"), Here.Y>Origin.Y+5 && Otto->GetMovementBase()==Platform.Get());
+            Stage = 47;
+            break;
+        case 47:
+            Key(EKeys::SpaceBar,true);
+            Stage = 49;
+            break;
+        case 49:
+        {
+            Test.TestTrue(TEXT("Jump from deck"),Velocity.Z>0);
+            Key(EKeys::SpaceBar,false);
+            Key(EKeys::W,true);
+            Stage = 56;
+            Next += 1.2;
+            break;
+        }
+        case 56:
+            Key(EKeys::W,false);
+            Test.TestTrue(TEXT("Airborne W ignored and land back on deck"), Otto->GetMovementBase()==Platform.Get() && PC->GetPawn()==Otto);
+            Stage = 57;
+            break;
+        case 57:
+            BlendStart = World->GetTimeSeconds();
+            CloseView = PC->PlayerCameraManager->GetCameraLocation();
+            Key(EKeys::W,true);
+            Stage = 50;
+            break;
+        case 50:
+            Key(EKeys::W,false);
+            Test.TestTrue(TEXT("First half locks controls"),PC->GetPawn()==Otto && Otto->IsHidden());
+            Next = 0;
+            break;
+        case 51:
+            MidView = PC->PlayerCameraManager->GetCameraLocation();
+            Test.AddInfo(FString::Printf(TEXT("First frame in mech %.3f s after W"),World->GetTimeSeconds()-BlendStart));
+            Test.TestTrue(TEXT("Mid blend transfers control"),PC->GetPawn()==Robot.Get());
+            if (FApp::CanEverRender()) FScreenshotRequest::RequestScreenshot(FPaths::ProjectSavedDir()/TEXT("OttoWork/DeckBlend.png"),false,false);
+            Next += .65;
+            break;
+        case 52:
+        {
+            const FVector FarView = PC->PlayerCameraManager->GetCameraLocation();
+            const double Travel = FVector::Distance(CloseView,FarView);
+            const double Ratio = FVector::Distance(CloseView,MidView)/FMath::Max(Travel,1.);
+            Test.AddInfo(FString::Printf(TEXT("Camera travel %.1f cm, at handoff sample %.1f%%"),Travel,100.*Ratio));
+            Test.TestTrue(TEXT("Camera still blending after handoff"),Travel>100 && FMath::Abs(Ratio-.5)<.12);
+            Test.TestTrue(TEXT("Mech and open deck"), PC->GetViewTarget()==Robot.Get() && Platform->IsQueryCollisionEnabled());
+            if (FApp::CanEverRender()) FScreenshotRequest::RequestScreenshot(FPaths::ProjectSavedDir()/TEXT("OttoWork/DeckOpen.png"),false,false);
+            Key(EKeys::G,true);
+            Next += 1.35;
+            break;
+        }
+        case 53:
+            Key(EKeys::G,false);
+            Test.TestTrue(TEXT("G stows"),!Platform->IsQueryCollisionEnabled() && !Robot->FindComponentByClass<UQuadDeckComponent>()->IsMoving());
+            if (FApp::CanEverRender()) FScreenshotRequest::RequestScreenshot(FPaths::ProjectSavedDir()/TEXT("OttoWork/DeckClosed.png"),false,false);
+            Key(EKeys::Gamepad_DPad_Down,true);
+            Next += 1.35;
+            break;
+        case 54:
+            Key(EKeys::Gamepad_DPad_Down,false);
+            Test.TestTrue(TEXT("Dpad deploys without exiting"),Platform->IsQueryCollisionEnabled() && PC->GetPawn()==Robot.Get());
+            Key(EKeys::Gamepad_DPad_Up,true);
+            Next += .35;
+            break;
+        case 55:
+        {
+            Key(EKeys::Gamepad_DPad_Up,false);
+            Test.TestTrue(TEXT("Dpad exits onto open deck"),PC->GetPawn()==Otto && Otto->GetMovementBase()==Platform.Get());
+            if (FApp::CanEverRender())
+            {
+                const FVector View = Here + FVector(-405,490,210);
+                auto* Camera = World->SpawnActor<ACameraActor>(View,(Here+FVector(100,0,-38)-View).Rotation());
+                Camera->GetCameraComponent()->SetFieldOfView(48);
+                Camera->GetCameraComponent()->bConstrainAspectRatio = false;
+                PC->SetViewTarget(Camera);
+                Stage = 58;
+                break;
+            }
+            Stage = 59;
+            break;
+        }
+        case 58:
+            FScreenshotRequest::RequestScreenshot(FPaths::ProjectSavedDir()/TEXT("OttoWork/DeckSide.png"),false,false);
+            break;
+        case 59:
+        {
+            PC->SetViewTarget(Otto);
+            Otto->GetCharacterMovement()->SetPlaneConstraintOrigin(SpawnPoint);
+            Otto->GetCharacterMovement()->SetMovementMode(MOVE_Falling);
+            Otto->SetActorLocation(SpawnPoint);
             Key(EKeys::D,true);
             Next += 1.22;
             Stage = 41;
@@ -121,25 +247,9 @@ public:
             Key(EKeys::Gamepad_DPad_Up,true);
             break;
         case 33:
-            Test.TestTrue(TEXT("D-pad up returns control and view to mech"),
-                PC->GetPawn()==Robot.Get() && PC->GetViewTarget()==Robot.Get());
-            PC->InputKey(FInputKeyParams(EKeys::Gamepad_DPad_Up, IE_Repeat, 1.0));
-            Cabin->AddWorldOffset(FVector(-40,20,25));
-            break;
-        case 34:
-            Test.TestTrue(TEXT("D-pad repeat does not toggle again"), PC->GetPawn()==Robot.Get());
+            Test.TestTrue(TEXT("Cannot board on cabin roof"), PC->GetPawn()==Otto);
             Key(EKeys::Gamepad_DPad_Up,false);
-            Test.TestTrue(TEXT("Unpossessed Otto follows platform in 3D"), (Here-Origin).Equals(FVector(-40,20,25),3));
-            Stage = 44;
-            break;
-        case 44:
-            Key(EKeys::Gamepad_DPad_Up,true);
-            Stage = 35;
-            break;
-        case 35:
-            Test.TestTrue(TEXT("D-pad up transfers control and view to Otto"),
-                PC->GetPawn()==Otto && PC->GetViewTarget()==Otto);
-            Key(EKeys::Gamepad_DPad_Up,false);
+            Stage = 36;
             Key(EKeys::SpaceBar,true);
             break;
         case 36:
@@ -156,7 +266,7 @@ public:
         {
             Key(EKeys::D,false);
             Test.TestTrue(TEXT("Walk off roof"), Otto->GetMovementBase()!=Cabin.Get());
-            Cabin->AddWorldOffset(FVector(40,-20,-25));
+
             const FVector Point = Foot->GetComponentLocation()+FVector(0,0,Foot->Bounds.BoxExtent.Z+140);
             Otto->GetCharacterMovement()->StopMovementImmediately();
             Otto->GetCharacterMovement()->SetMovementMode(MOVE_Falling);
@@ -246,8 +356,8 @@ public:
             break;
         case 8:
             Key(EKeys::Tab,false);
-            Test.TestTrue(TEXT("Mech restored"), PC->GetPawn()==Robot.Get() && PC->GetViewTarget()==Robot.Get());
-            Test.TestTrue(TEXT("Unpossessed Otto lands"), Otto->GetCharacterMovement()->IsMovingOnGround());
+            Test.TestTrue(TEXT("Tab cannot board in air"), PC->GetPawn()==Otto && PC->GetViewTarget()==Otto);
+            Test.TestTrue(TEXT("Otto lands after rejected command"), Otto->GetCharacterMovement()->IsMovingOnGround());
             break;
         case 9: Key(EKeys::Tab,true); break;
         case 10:
@@ -337,9 +447,10 @@ private:
     FAutomationTestBase& Test;
     double Start = FPlatformTime::Seconds();
     double Next = 0.7;
-    double AxisEnd = 0;
+    double AxisEnd = 0, BlendStart = 0;
     int32 Stage = 0;
-    FVector Origin;
+    FVector SpawnPoint, Origin, CloseView, MidView;
+    TWeakObjectPtr<UBoxComponent> Platform;
     TWeakObjectPtr<APawn> Robot;
     TWeakObjectPtr<UBoxComponent> Cabin, Foot;
     TWeakObjectPtr<AOttoCharacter> Original, Rotated;

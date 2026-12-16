@@ -1,4 +1,6 @@
 #include "QuadFootStepComponent.h"
+#include "QuadDeckComponent.h"
+#include "Engine/SkeletalMesh.h"
 
 #include "Components/PrimitiveComponent.h"
 #include "Components/BoxComponent.h"
@@ -76,6 +78,13 @@ void UQuadFootStepComponent::BeginPlay()
     auto* Body = GetOwner()->FindComponentByClass<USkeletalMeshComponent>();
     if (!Body || Body->GetBoneIndex(TEXT("cockpit")) == INDEX_NONE) return;
 
+    if (Body->GetSkeletalMeshAsset() && Body->GetSkeletalMeshAsset()->GetName()==TEXT("SKM_QuadRobot"))
+    {
+        Deck = NewObject<UQuadDeckComponent>(GetOwner(),TEXT("QuadDeck"),RF_Transient);
+        Deck->RegisterComponent();
+        Deck->Install(Body);
+    }
+
     // SKM_QuadRobot reference geometry in bone-local centimetres. Block pawn
     // sweeps only: foot probes, IK, camera traces and grip queries stay unchanged.
     auto AddBox = [Body](FName Bone, FVector Center, FVector Extent)
@@ -129,6 +138,7 @@ bool UQuadFootStepComponent::InitializeFootSteps(USkeletalMeshComponent* Skeleta
 		Interaction->ResetFeet(0);
 	}
 	Mesh = SkeletalMesh;
+    Plan = FCoordinator();
     bMode8BodyCalibrated = false;
 	Legs.Reset();
     OtherSwing = FIndependentSwing();
@@ -572,38 +582,44 @@ bool UQuadFootStepComponent::ProbeSurface(const FVector& Point, const FVector& N
 		&& !Hit.bStartPenetrating && FVector::DotProduct(Hit.ImpactNormal, Normal) >= 0.573576;
 }
 
-bool UQuadFootStepComponent::IsReachable(const FLeg& Leg, const FTransform& BodyPose, const FVector& Location,
-	const float MinBend, const float MaxBend, float* Violation) const
+UQuadFootStepComponent::FReach UQuadFootStepComponent::Measure(const FLeg& Leg, const FTransform& Pose,
+    const FVector& Point, float MinBend, float MaxBend) const
 {
-	const FVector Up = BodyPose.GetRotation().GetUpVector();
-	const FVector Radial = BodyPose.TransformVectorNoScale(Leg.RadialLocal);
-	const FTransform HipFrame(ContactFrame(Radial, Up), BodyPose.TransformPosition(Leg.HipLocal));
-	float KneeBend, HipYaw, HipPitch;
-	const bool bReachable = UQuadIKMathLibrary::ValidateTwoBoneReach(HipFrame, Location, Leg.UpperLength, Leg.LowerLength,
-		MinBend, MaxBend, -75.0f, 75.0f, -80.0f, 80.0f, KneeBend, HipYaw, HipPitch);
-	if (Violation)
-	{
-		*Violation = 0.0f;
-		if (!bReachable)
-		{
-			const FVector Offset = Location - HipFrame.GetLocation();
-			const double Distance = Offset.Length();
-			const double MinDistance = FMath::Max(0.01, static_cast<double>(FMath::Abs(Leg.UpperLength - Leg.LowerLength)));
-			const double MaxDistance = Leg.UpperLength + Leg.LowerLength;
-			if (Distance < MinDistance || Distance > MaxDistance - 0.01)
-			{
-				const double ClampedDistance = FMath::Clamp(Distance, MinDistance + 0.01, MaxDistance - 0.01);
-				const FVector Direction = Distance > UE_SMALL_NUMBER ? Offset / Distance : HipFrame.GetRotation().GetForwardVector();
-				UQuadIKMathLibrary::ValidateTwoBoneReach(HipFrame, HipFrame.GetLocation() + Direction * ClampedDistance,
-					Leg.UpperLength, Leg.LowerLength, MinBend, MaxBend, -75.0f, 75.0f, -80.0f, 80.0f,
-					KneeBend, HipYaw, HipPitch);
-			}
-			*Violation = FMath::Max3(MinDistance - Distance, Distance - MaxDistance, 0.0)
-				+ FMath::Max3(FMath::Min(MinBend, MaxBend) - KneeBend, KneeBend - FMath::Max(MinBend, MaxBend), 0.0f)
-				+ FMath::Max(FMath::Abs(HipYaw) - 75.0f, 0.0f) + FMath::Max(FMath::Abs(HipPitch) - 80.0f, 0.0f);
-		}
-	}
-	return bReachable;
+    const FVector Hip = Pose.TransformPosition(Leg.HipLocal);
+    const FTransform Frame(ContactFrame(Pose.TransformVectorNoScale(Leg.RadialLocal), Pose.GetUnitAxis(EAxis::Z)), Hip);
+    const FVector Offset = Point-Hip;
+    const double D = Offset.Length();
+    const double Low = FMath::Abs(Leg.UpperLength-Leg.LowerLength), High = Leg.UpperLength+Leg.LowerLength;
+    FReach R;
+    // Preserve angular diagnostics even beyond full extension, where IK returns early.
+    const FVector Test = Hip + Offset.GetSafeNormal(UE_SMALL_NUMBER, Frame.GetUnitAxis(EAxis::X))
+        * FMath::Clamp(D,Low+.001,High-.001);
+    R.Valid = UQuadIKMathLibrary::ValidateTwoBoneReach(Frame,Test,Leg.UpperLength,Leg.LowerLength,
+        MinBend,MaxBend,-75,75,-80,80,R.Knee,R.Yaw,R.Pitch) && D>=Low && D<=High && D>.001;
+    R.Gap[0] = FMath::Min(D-Low,High-D);
+    R.Gap[1] = FMath::Min(R.Knee-FMath::Min(MinBend,MaxBend),FMath::Max(MinBend,MaxBend)-R.Knee);
+    R.Gap[2] = 75.-FMath::Abs(R.Yaw);
+    R.Gap[3] = 80.-FMath::Abs(R.Pitch);
+    R.Margin = FMath::Min(FMath::Min(R.Gap[0]/FMath::Max(1.,High-Low),R.Gap[1]/FMath::Max(1.f,FMath::Abs(MaxBend-MinBend))),
+        FMath::Min(R.Gap[2]/75.,R.Gap[3]/80.));
+    return R;
+}
+
+bool UQuadFootStepComponent::FReach::Allows(const FReach& Next) const
+{
+    if (Next.Valid) return true;
+    if (Valid) return false;
+    for (int i=0; i<4; ++i)
+        if (Next.Gap[i]<FMath::Min(0.,Gap[i])-.0001) return false;
+    return true;
+}
+
+bool UQuadFootStepComponent::IsReachable(const FLeg& Leg,const FTransform& BodyPose,const FVector& Location,
+    float MinBend,float MaxBend,float* Violation) const
+{
+    const FReach R = Measure(Leg,BodyPose,Location,MinBend,MaxBend);
+    if (Violation) *Violation = FMath::Max(0.,-R.Margin);
+    return R.Valid;
 }
 
 bool UQuadFootStepComponent::CanMoveSole(const FVector& From, const FVector& To, const FVector& Normal,
@@ -760,35 +776,7 @@ bool UQuadFootStepComponent::FindLiftRoute(const FLeg& Leg, const FTransform& Bo
 bool UQuadFootStepComponent::CanPrepareBody(const FTransform& From, const FTransform& To,
 	const float MinBend, const float MaxBend) const
 {
-	const FVector PelvisLocal = Mesh->GetSocketTransform(PelvisSocket, RTS_Component).GetLocation();
-	const FCollisionQueryParams Query(SCENE_QUERY_STAT(QuadBodyPreparation), false, GetOwner());
-	// The torso sweep complements the per-leg constraints while all four feet are planted.
-	constexpr float TorsoSweepRadius = 35.0f;
-	if (GetWorld()->SweepTestByChannel(From.TransformPosition(PelvisLocal), To.TransformPosition(PelvisLocal),
-		FQuat::Identity, ECC_Visibility, FCollisionShape::MakeSphere(TorsoSweepRadius), Query))
-	{
-		return false;
-	}
-
-	const int32 Samples = FMath::Max(1, FMath::CeilToInt(FVector::Dist(From.GetLocation(), To.GetLocation()) / PathSampleSpacing));
-	FTransform SamplePose = From;
-	for (int32 Sample = 1; Sample <= Samples; ++Sample)
-	{
-		SamplePose.SetLocation(FMath::Lerp(From.GetLocation(), To.GetLocation(), static_cast<double>(Sample) / Samples));
-		for (int32 Index = 0; Index < Legs.Num(); ++Index)
-		{
-			FTransform Target;
-			FVector Contact, Normal;
-			float Weight;
-			bool bControlling;
-			GetLegPose(Index, Target, Contact, Normal, Weight, bControlling);
-			if (!IsReachable(Legs[Index], SamplePose, Target.GetLocation(), MinBend, MaxBend))
-			{
-				return false;
-			}
-		}
-	}
-	return true;
+    return BodyPath(From,To,MinBend,MaxBend);
 }
 
 bool UQuadFootStepComponent::PlanInitialLift(const FLeg& Leg, const float Clearance, const float MinBend, const float MaxBend)
@@ -797,6 +785,33 @@ bool UQuadFootStepComponent::PlanInitialLift(const FLeg& Leg, const float Cleara
 	RouteIndex = 1;
 	bStepUpRoute = false;
 	RecoveryClearance = 0.0f;
+    if (bDualAdvancing && !bParking[0] && !bParking[1])
+    {
+        FVector End;
+        float Height;
+        if (IsReachable(Leg,BodyPose,SwingPose.GetLocation(),MinBend,MaxBend)
+            && HasRoom(ActiveLegID,BodyPose,false,&End,&Height))
+        {
+            LiftRoute = {SwingPose.TransformPosition(Leg.LocalSole), End};
+            RecoveryClearance = Height;
+            return true;
+        }
+        // Preserve existing routes around ledges where a vertical lift is obstructed.
+        if (FindLiftRoute(Leg,BodyPose,Clearance,MinBend,MaxBend))
+        {
+            const FVector Offset = SwingPose.TransformVector(Leg.LocalSole);
+            const FVector Goal = LiftRoute.Last();
+            for (int d=0; d<8; ++d)
+            {
+                const FVector Dir = SearchDirection(ContactFrame(Heading,LiftNormal).GetForwardVector(),LiftNormal,d);
+                if (IsReachable(Leg,BodyPose,Goal+Dir*10-Offset,MinBend,MaxBend)
+                    && CanTraverseSole(Leg,BodyPose,Goal,Goal+Dir*10,MinBend,MaxBend)) return true;
+            }
+            LiftRoute.Reset();
+        }
+        StartRecovery(ActiveLegID,false);
+        return false;
+    }
 	if (FindLiftRoute(Leg, BodyPose, Clearance, MinBend, MaxBend))
 	{
 		return true;
@@ -804,7 +819,8 @@ bool UQuadFootStepComponent::PlanInitialLift(const FLeg& Leg, const float Cleara
 
 	const FVector Inward = ContactFrame(BodyPose.TransformPosition(Leg.HipLocal) - Leg.Contact, LiftNormal).GetForwardVector();
 	// A swinging second leg forbids torso preparation, but foot-only recovery is still safe.
-	const bool bCanPrepareBody = OtherSwing.Phase == EQuadFootPhase::Planted;
+	const bool bCanPrepareBody = OtherSwing.Phase == EQuadFootPhase::Planted
+        && IsReachable(Leg,BodyPose,SwingPose.GetLocation(),MinBend,MaxBend);
 	for (int32 Distance = 5; bCanPrepareBody && Distance <= 15; Distance += 5)
 	{
 		for (int32 Direction = 0; Direction < 8; ++Direction)
@@ -1088,6 +1104,8 @@ void UQuadFootStepComponent::HandleDualButtonSide(int32 Side, FVector2D Input, b
 
 void UQuadFootStepComponent::BeginParking()
 {
+    Plan.Ready = Plan.Settled = false;
+    Plan.Recovery = FRecovery();
     ParkingTime = 0.f;
     for (int32 Side = 0; Side < 2; ++Side)
     {
@@ -1148,6 +1166,9 @@ void UQuadFootStepComponent::AdvanceDualFeet(float DeltaSeconds, float LiftClear
         {PC->GetInputAnalogKeyState(EKeys::Gamepad_RightX), PC->GetInputAnalogKeyState(EKeys::Gamepad_RightY)}
     };
     bDualAdvancing = true;
+    Plan.MinBend = MinKneeBend;
+    Plan.MaxBend = MaxKneeBend;
+    Plan.Clearance = FMath::Max(1.f,LiftClearance);
     if (Interaction)
         for (int32 Leg = 0; Leg < Legs.Num(); ++Leg)
             if (Interaction->Feet[Leg].bContact && !Interaction->Feet[Leg].Contact.Hit.GetComponent())
@@ -1161,11 +1182,19 @@ void UQuadFootStepComponent::AdvanceDualFeet(float DeltaSeconds, float LiftClear
             PC->IsInputKeyDown(Side == 0 ? EKeys::Gamepad_LeftShoulder : EKeys::Gamepad_RightShoulder), RearDown);
         if (PC->WasInputKeyJustPressed(Side == 0 ? EKeys::Gamepad_LeftThumbstick : EKeys::Gamepad_RightThumbstick))
             ToggleSideGrip(Side, MinKneeBend, MaxKneeBend);
+        if (Side) SwapDualState();
+    }
+    const bool bSolve = Mesh && Legs.Num()==4 && DeltaSeconds>0;
+    if (bSolve) PredictFeet(DeltaSeconds,MoveSpeed);
+    for (int32 Side=0;Side<2;++Side)
+    {
+        if (Side) SwapDualState();
         AdvanceGrips(FMath::Clamp(DeltaSeconds, 0.0f, 0.05f), MoveSpeed, MinKneeBend, MaxKneeBend, Side);
         AdvanceSingleFoot(DeltaSeconds, LiftClearance, MoveSpeed, MinKneeBend, MaxKneeBend);
         if (Side == 1) SwapDualState();
     }
     bDualAdvancing = false;
+    if (bSolve) CoordinatePose(DeltaSeconds);
     if (bShowControlMode && GEngine)
         GEngine->AddOnScreenDebugMessage(reinterpret_cast<uint64>(this), 0.1f, FColor::Cyan, GetControlModeLabel());
 }
@@ -1174,6 +1203,7 @@ void UQuadFootStepComponent::AdvanceFootStep(const float DeltaSeconds, const flo
     const float MoveSpeed, const float MinKneeBend, const float MaxKneeBend)
 {
     if (!Mesh || Legs.IsEmpty() || (Interaction && Interaction->bDispatching)) return;
+    if (Deck && Deck->IsParked()) return;
     AdvanceDualFeet(DeltaSeconds, LiftClearance, MoveSpeed, MinKneeBend, MaxKneeBend);
 }
 
@@ -1263,8 +1293,10 @@ void UQuadFootStepComponent::AdvanceSubstep(const float DeltaSeconds, const floa
 	{
 		if (LiftRoute.IsEmpty())
 		{
+            if (bDualAdvancing && Plan.Recovery.Leg==ActiveLegID && !bParking[0] && !bParking[1]) return;
 			if (!PlanInitialLift(Leg, Clearance, MinKneeBend, MaxKneeBend))
 			{
+                if (bDualAdvancing && Plan.Recovery.Leg!=INDEX_NONE) return;
 				UE_LOG(LogQuadFootStep, Verbose, TEXT("%s leg %d: %s"), *GetOwner()->GetName(), ActiveLegID, *LiftDiagnostic);
 				Phase = EQuadFootPhase::Planted;
 			}
@@ -1360,7 +1392,8 @@ void UQuadFootStepComponent::AdvanceSubstep(const float DeltaSeconds, const floa
 	{
 		const float AimClearance = RecoveryClearance > 0.0f ? RecoveryClearance : Clearance;
 		const FVector OnStartPlane = Leg.Contact + FVector::VectorPlaneProject(CurrentSole - Leg.Contact, LiftNormal);
-		const FVector Velocity = GetAimVelocity(LiftNormal, MoveSpeed);
+		const FVector Velocity = bDualAdvancing && !bParking[0] && !bParking[1] && Plan.Ready
+            ? Plan.Filtered[ActiveLegID] : GetAimVelocity(LiftNormal, MoveSpeed);
 		bool bAimBlocked = false;
 		if (!Velocity.IsNearlyZero())
 		{
@@ -1608,19 +1641,26 @@ FTransform UQuadFootStepComponent::ResolveFootBodyPose(const FTransform& Support
 	}
 
 	const FTransform Current = Mesh->GetComponentTransform();
+    if (Deck && Deck->IsParked()) return Deck->IdlePose();
     if (Phase == EQuadFootPhase::PreparingLift) return PreparedBodyPose;
     if (OtherSwing.Phase == EQuadFootPhase::PreparingLift) return OtherSwing.PreparedBodyPose;
+    if (Plan.Ready) return Plan.Result;
+    return FollowTerrain(Current,GetWorld()->GetDeltaSeconds());
+}
+
+FTransform UQuadFootStepComponent::FollowTerrain(const FTransform& Current,float Dt) const
+{
     FTransform Desired;
     if (!BuildMode8BodyTarget(Current, Desired)) return Current;
     Desired.SetScale3D(Current.GetScale3D());
 
-	float Alpha = 1.0f - FMath::Exp(-10.0f * GetWorld()->GetDeltaSeconds());
+	float Alpha = 1.0f - FMath::Exp(-10.0f * Dt);
 	for (int32 Attempt = 0; Attempt < 6; ++Attempt, Alpha *= 0.5f)
 	{
 		FTransform Next;
 		Next.Blend(Current, Desired, Alpha);
         {
-            const FVector PelvisLocal = Mesh->GetComponentTransform().InverseTransformPosition(Mesh->GetSocketLocation(PelvisSocket));
+            const FVector PelvisLocal = Mesh->GetSkeletalMeshAsset() ? Mesh->GetSocketTransform(PelvisSocket,RTS_Component).GetLocation() : FVector::ZeroVector;
             const FCollisionQueryParams Query(SCENE_QUERY_STAT(QuadDualBodyFollow), false, GetOwner());
             const FVector Start = Current.TransformPosition(PelvisLocal);
             bool bClear = false;
@@ -1628,7 +1668,8 @@ FTransform UQuadFootStepComponent::ResolveFootBodyPose(const FTransform& Support
             {
                 FHitResult Hit;
                 const FVector End = Next.TransformPosition(PelvisLocal);
-                if (!GetWorld()->SweepSingleByChannel(Hit, Start, End, FQuat::Identity,
+                if (!(Deck && Deck->Blocked(Current,Next,Hit)) &&
+                    !GetWorld()->SweepSingleByChannel(Hit, Start, End, FQuat::Identity,
                     ECC_Visibility, FCollisionShape::MakeSphere(35.0f), Query))
                 {
                     bClear = true;
@@ -1636,7 +1677,7 @@ FTransform UQuadFootStepComponent::ResolveFootBodyPose(const FTransform& Support
                 }
                 if (Hit.bStartPenetrating || Hit.Normal.IsNearlyZero()) break;
                 // Follow the blocking surface instead of freezing both height and planar motion at a step edge.
-                const double IntoSurface = FVector::DotProduct(End - Hit.Location, Hit.Normal);
+                const double IntoSurface = FVector::DotProduct(Hit.TraceEnd - Hit.Location, Hit.Normal);
                 Next.AddToTranslation(Hit.Normal * (FMath::Max(0.0, -IntoSurface) + 0.1));
             }
             if (!bClear) continue;

@@ -82,6 +82,34 @@ bool FQuadTerrainRecoveryTest::RunTest(const FString& Parameters)
         const FVector Facing = (Pose.GetLocation() - Hip).GetSafeNormal();
         Mesh->AddWorldOffset(Facing * (FVector::Distance(Pose.GetLocation(), Hip) - Wanted));
         if (Case == 2) Block(Contact + Normal * 5, FVector(330, 330, 4));
+        // Exercise the shared planner with the real skeleton and selector input.
+        const auto OriginalLegs = Step->Legs;
+        const FTransform Trapped = Mesh->GetComponentTransform();
+        PC->PlayerInput = NewObject<UEnhancedPlayerInput>(PC);
+        PC->InputKey(FInputKeyParams(EKeys::Gamepad_RightShoulder, IE_Pressed, 1.0));
+        const TArray<UInputComponent*> Stack;
+        for (int Frame = 0; Frame < 150; ++Frame)
+        {
+            PC->PlayerInput->ProcessInputStack(Stack, 1.f/60, false);
+            Step->AdvanceFootStep(1.f/60, 30, 150, 3, 90);
+            Mesh->SetWorldTransform(Step->ResolveFootBodyPose(Mesh->GetComponentTransform()));
+            if (Step->OtherSwing.Phase == EQuadFootPhase::Aiming) break;
+        }
+        if (Case < 2)
+        {
+            TestTrue(*FString::Printf(TEXT("Mode 8 recovery case %d lifts selected leg: %s"), Case, *Step->Plan.Reason),
+                Step->OtherSwing.ActiveLegID == Leg && Step->OtherSwing.Phase == EQuadFootPhase::Aiming
+                && (FootPose(Leg).TransformPosition(LocalSole)-Contact).Dot(Normal) >= 7.9);
+        }
+        else TestTrue(TEXT("Obstructed lift remains anchored"), FootPose(Leg).Equals(Pose,.01));
+        for (int i=0; i<4; ++i)
+            if (i!=Leg) TestTrue(TEXT("Mode 8 support remains pinned"),FootPose(i).Equals(OriginalLegs[i].Planted,.001));
+        PC->InputKey(FInputKeyParams(EKeys::Gamepad_RightShoulder, IE_Released, 0.0));
+        Mesh->SetWorldTransform(Transform);
+        Step->InitializeFootSteps(Mesh);
+        // The overhead obstruction was added after probing the original ground.
+        Step->Legs = OriginalLegs;
+        Mesh->SetWorldTransform(Trapped);
         Step->BeginFootSelection(Leg);
         Advance(140, 90);
         if (Case == 2)
@@ -236,6 +264,7 @@ bool FQuadTerrainRecoveryTest::RunTest(const FString& Parameters)
             BodyFrames(120);
             TestTrue(TEXT("Mode 8 terrain crossing lands with body constraints enabled"), Step->OtherSwing.Phase == EQuadFootPhase::Planted);
             const double BodyHeight = FVector::DotProduct(Mesh->GetComponentLocation() - BodyStart, SurfaceNormal);
+            AddInfo(FString::Printf(TEXT("Terrain %.1f body %.1f tilt %.5f reason %s hit %s"),Height,BodyHeight,Mesh->GetUpVector().Dot(SurfaceNormal),*Step->Plan.Reason,*GetNameSafe(Step->Plan.Block.GetActor())));
             TestTrue(TEXT("Mode 8 torso follows the sign of the terrain height"), Height > 0 ? BodyHeight > 5 : BodyHeight < -5);
             TestTrue(TEXT("Mode 8 adapts torso tilt on staggered parallel supports"),
                 FVector::DotProduct(Mesh->GetUpVector(), SurfaceNormal) < .999);

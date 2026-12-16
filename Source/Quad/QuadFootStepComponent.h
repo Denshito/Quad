@@ -105,6 +105,76 @@ public:
 	float TerrainProbeDrop = 125.0f;
 
 private:
+    friend class FQuadPoseTest;
+
+    // One shared plan, indexed by physical leg. Never swap it with stick ownership.
+    struct FReach
+    {
+        float Knee = 0, Yaw = 0, Pitch = 0;
+        double Gap[4] = {}; // length (cm), knee, yaw, pitch (degrees)
+        double Margin = 0;
+        bool Valid = false;
+        bool Allows(const FReach& Next) const;
+    };
+    struct FNode
+    {
+        FTransform Body;
+        int32 Parent = -1, Depth = 0, Direction = 0;
+        double Cost = 0;
+    };
+    struct FRecovery
+    {
+        int32 Leg = INDEX_NONE;
+        bool Air = false;
+        FVector Intent = FVector::ZeroVector;
+        TArray<FNode> Nodes;
+        TArray<FTransform> Path;
+        int32 Waypoint = 0;
+        double Retry = 0, Started = 0;
+    };
+    struct FPoseFrame
+    {
+        double Time = 0;
+        FTransform Body, Result;
+        FVector Feet[4], Intent[4], Accepted[4], Contact[4], Normals[4];
+        int32 Active[2] = {};
+        uint8 State[2] = {}, Grip[4] = {};
+        FVector BlockNormal = FVector::ZeroVector;
+        FName Blocker;
+        FString Reason;
+        double Ms = 0;
+    };
+    struct FCoordinator
+    {
+        float MinBend = 3, MaxBend = 145, Clearance = 30;
+        bool Ready = false, Settled = false;
+        float Quiet = 0;
+        FTransform Result = FTransform::Identity;
+        FVector Intent[4] = {}, Filtered[4] = {}, Before[4] = {};
+        float Stalled[4] = {};
+        bool Limited[4] = {};
+        FRecovery Recovery;
+        FString Reason;
+        FHitResult Block;
+        TArray<FPoseFrame> History;
+        int32 Write = 0, DumpRequest = 0;
+        double Time = 0, NextDump = 0, Start = 0;
+        int32 Suggested = INDEX_NONE;
+    } Plan;
+    void PredictFeet(float Dt, float Speed);
+    void CoordinatePose(float Dt);
+    bool SearchRecovery(const FTransform& Current, float Dt);
+    void TracePose(float Dt);
+    void StartRecovery(int32 Leg, bool Air);
+    bool BodyPath(const FTransform& From, const FTransform& To, float MinBend, float MaxBend, FHitResult* Block = nullptr) const;
+    bool PreserveOptions(const FTransform& From, const FTransform& To, int32 Except = INDEX_NONE) const;
+    bool HasRoom(int32 Id, const FTransform& Pose, bool Air, FVector* Exit = nullptr, float* Height = nullptr) const;
+    FTransform FootTarget(int32 Id) const;
+    FTransform FollowTerrain(const FTransform& Current, float Dt) const;
+
+    UPROPERTY(Transient)
+    TObjectPtr<class UQuadDeckComponent> Deck;
+
 	friend class FQuadLegControlsTest;
 	friend class FQuadTerrainRecoveryTest;
 	friend class FQuadGripControlsTest;
@@ -145,6 +215,7 @@ private:
 	TObjectPtr<UQuadFootInteractionComponent> Interaction;
 
 	TArray<FLeg> Legs;
+    FReach Measure(const FLeg& Leg, const FTransform& Pose, const FVector& Point, float MinBend, float MaxBend) const;
 	int32 ActiveLegID = INDEX_NONE;
 	int32 FocusedLegID = INDEX_NONE;
 	int32 LastRequestedID = INDEX_NONE;

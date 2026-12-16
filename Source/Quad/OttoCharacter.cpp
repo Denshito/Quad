@@ -1,5 +1,5 @@
 #include "OttoCharacter.h"
-#include "QuadFootStepComponent.h"
+#include "QuadDeckComponent.h"
 #include "Camera/CameraComponent.h"
 #include "Components/CapsuleComponent.h"
 #include "Engine/LocalPlayer.h"
@@ -85,17 +85,25 @@ void AOttoCharacter::BeginPlay()
     Motion->SetPlaneConstraintOrigin(GetActorLocation());
     Motion->SetPlaneConstraintNormal(GetActorForwardVector());
     Motion->SetPlaneConstraintEnabled(true);
+}
 
+void AOttoCharacter::AssignPilot(APlayerController* ControllerOwner)
+{
+    if (SwitchInput) return;
     // Keep the switch on the controller stack when possession recreates pawn input.
-    Pilot = GetWorld()->GetFirstPlayerController();
+    Pilot = ControllerOwner;
     if (Pilot.IsValid() && Pilot->IsLocalController())
     {
         SwitchInput = NewObject<UInputComponent>(this);
         SwitchInput->RegisterComponent();
         SwitchInput->Priority = 100;
-        SwitchInput->BindKey(EKeys::Tab, IE_Pressed, this, &AOttoCharacter::TogglePilot);
+        SwitchInput->BindKey(EKeys::Tab, IE_Pressed, this, &AOttoCharacter::ExitMech);
+        SwitchInput->BindKey(EKeys::W, IE_Pressed, this, &AOttoCharacter::EnterMech);
+        SwitchInput->BindKey(EKeys::G, IE_Pressed, this, &AOttoCharacter::SwitchDeck);
+        SwitchInput->BindKey(EKeys::Gamepad_DPad_Down, IE_Pressed, this, &AOttoCharacter::SwitchDeck);
         SwitchInput->BindKey(EKeys::Gamepad_DPad_Up, IE_Pressed, this, &AOttoCharacter::TogglePilot);
         Pilot->PushInputComponent(SwitchInput);
+        if (Pilot->GetPawn()!=this) Stow();
     }
 }
 
@@ -103,6 +111,7 @@ void AOttoCharacter::EndPlay(const EEndPlayReason::Type Reason)
 {
     if (Pilot.IsValid() && SwitchInput)
     {
+        if (BlendElapsed >= 0) Pilot->bAutoManageActiveCameraTarget = bAutomaticCamera;
         Pilot->PopInputComponent(SwitchInput);
         SetOttoInput(false);
     }
@@ -121,31 +130,119 @@ void AOttoCharacter::SetOttoInput(bool bEnable)
 
 void AOttoCharacter::TogglePilot()
 {
-    if (!Pilot.IsValid() || !HasAuthority()) return;
-    APawn* Current = Pilot->GetPawn();
-    const bool bEnter = Current != this;
-    APawn* Robot = bEnter ? Current : Mech.Get();
-    if (!IsValid(Robot)) return;
-    auto* Step = Robot->FindComponentByClass<UQuadFootStepComponent>();
-    if (!Step) return;
+    if (Pilot.IsValid() && Pilot->GetPawn()==this) EnterMech();
+    else ExitMech();
+}
 
-    APawn* Target = bEnter ? this : Robot;
-    Pilot->Possess(Target);
-    if (Pilot->GetPawn() != Target) return;
+void AOttoCharacter::Stow()
+{
+    StopJumping();
+    UnCrouch();
+    ConsumeMovementInputVector();
+    SetBase(nullptr);
+    GetCharacterMovement()->StopMovementImmediately();
+    GetCharacterMovement()->DisableMovement();
+    SetActorEnableCollision(false);
+    SetActorHiddenInGame(true);
+}
+
+void AOttoCharacter::SwitchDeck()
+{
+    if (!Pilot.IsValid() || !HasAuthority() || bLeaving || !Pilot->GetPawn()) return;
+    if (auto* Current = Pilot->GetPawn()->FindComponentByClass<UQuadDeckComponent>())
+        Current->Request(!Current->IsOpen());
+}
+
+void AOttoCharacter::ExitMech()
+{
+    if (!Pilot.IsValid() || !HasAuthority() || bLeaving || BlendElapsed>=0) return;
+    APawn* Robot = Pilot->GetPawn();
+    if (!Robot || Robot==this) return;
+    Deck = Robot->FindComponentByClass<UQuadDeckComponent>();
+    if (!Deck.IsValid() || Deck->IsMoving()) return;
+    if (!Deck->IsStationary())
+    {
+        UQuadDeckComponent::Notify(TEXT("机甲尚未稳定"));
+        return;
+    }
+    FVector Point;
+    if (!Deck->FindExit(this,Point))
+    {
+        UQuadDeckComponent::Notify(TEXT("空间不足"));
+        return;
+    }
+    if (!Deck->Request(true)) return;
     Mech = Robot;
-    if (bEnter)
+    Deck->Park();
+    bLeaving = true;
+}
+
+void AOttoCharacter::EnterMech()
+{
+    if (!Pilot.IsValid() || Pilot->GetPawn()!=this || !HasAuthority() || BlendElapsed>=0 ||
+        !Mech.IsValid() || !Deck.IsValid() || !Deck->IsOccupiedBy(this)) return;
+    SetOttoInput(false);
+    Stow();
+    BlendElapsed = 0;
+    bDriveEnabled = false;
+    bAutomaticCamera = Pilot->bAutoManageActiveCameraTarget;
+    Pilot->bAutoManageActiveCameraTarget = false;
+    Pilot->SetViewTargetWithBlend(Mech.Get(),1.f,VTBlend_EaseInOut,2.f,true);
+}
+
+void AOttoCharacter::UpdateBoarding(float Dt)
+{
+    if (!Pilot.IsValid() || !Mech.IsValid() || !Deck.IsValid()) return;
+    if (bLeaving && !Deck->IsMoving())
     {
-        Step->BeginParking();
+        bLeaving = false;
+        FVector Point;
+        if (!Deck->IsOpen() || !Deck->FindExit(this,Point) || Pilot->GetPawn()!=Mech.Get())
+        {
+            Deck->Resume();
+            UQuadDeckComponent::Notify(TEXT("空间不足"));
+            return;
+        }
+        auto* Motion = GetCharacterMovement();
+        Motion->SetPlaneConstraintOrigin(Point);
+        SetActorLocation(Point,false,nullptr,ETeleportType::TeleportPhysics);
+        Motion->SetMovementMode(MOVE_Falling);
+        if (bIsCrouched) Motion->UnCrouch(false);
+        SetActorEnableCollision(true);
+        SetActorHiddenInGame(false);
+        // Uncrouching can shift the capsule up. The clearance query used a standing capsule.
+        SetActorLocation(Point,false,nullptr,ETeleportType::TeleportPhysics);
+        Pilot->Possess(this);
+        if (Pilot->GetPawn()!=this)
+        {
+            Stow();
+            Deck->Resume();
+            return;
+        }
+        SetOttoInput(true);
+        Pilot->SetViewTarget(this);
     }
-    else
+    if (BlendElapsed < 0) return;
+    BlendElapsed += Dt;
+    if (!bDriveEnabled && BlendElapsed>=.5f)
     {
-        Step->EndParking();
-        StopJumping();
-        UnCrouch();
-        ConsumeMovementInputVector();
+        Pilot->Possess(Mech.Get());
+        if (Pilot->GetPawn()!=Mech.Get())
+        {
+            Pilot->SetViewTarget(this);
+            Pilot->bAutoManageActiveCameraTarget = bAutomaticCamera;
+            BlendElapsed = -1;
+            bLeaving = true;
+            return;
+        }
+        bDriveEnabled = true;
+        Deck->Resume();
     }
-    SetOttoInput(bEnter);
-    Pilot->SetViewTarget(Target);
+    if (BlendElapsed>=1.f)
+    {
+        Pilot->bAutoManageActiveCameraTarget = bAutomaticCamera;
+        BlendElapsed = -1;
+    }
 }
 
 void AOttoCharacter::SetupPlayerInputComponent(UInputComponent* Input)
@@ -173,7 +270,8 @@ void AOttoCharacter::MoveSideways(const FInputActionValue& Value)
 void AOttoCharacter::Tick(float DeltaSeconds)
 {
     Super::Tick(DeltaSeconds);
-    UpdateVisual();
+    UpdateBoarding(DeltaSeconds);
+    if (!IsHidden()) UpdateVisual();
 }
 
 void AOttoCharacter::UpdateVisual()

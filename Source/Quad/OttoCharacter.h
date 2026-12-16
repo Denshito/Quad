@@ -34,6 +34,7 @@ public:
 
     UFUNCTION(BlueprintCallable, Category="Otto")
     void TogglePilot();
+    void AssignPilot(APlayerController* ControllerOwner);
 
 protected:
     virtual void BeginPlay() override;
@@ -78,6 +79,16 @@ private:
     FVector Horizontal = FVector::RightVector;
     float Facing = 1.f;
 
+    void ExitMech();
+    void EnterMech();
+    void SwitchDeck();
+    void UpdateBoarding(float Dt);
+    void Stow();
+    bool bLeaving = false;
+    bool bDriveEnabled = false;
+    bool bAutomaticCamera = true;
+    float BlendElapsed = -1.f;
+    TWeakObjectPtr<class UQuadDeckComponent> Deck;
     void MoveSideways(const FInputActionValue& Value);
     void StartCrouch();
     void StopCrouch();

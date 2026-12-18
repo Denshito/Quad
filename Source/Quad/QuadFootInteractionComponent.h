@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #include "Components/ActorComponent.h"
 #include "QuadFootInteractable.h"
@@ -16,6 +16,8 @@ class QUAD_API UQuadFootInteractionComponent : public UActorComponent
 	GENERATED_BODY()
 
 public:
+    void EndGripsForLockedReceiver(UObject* Receiver);
+    bool IsGrippingTube(int32 LegID) const;
 	UFUNCTION(BlueprintCallable, Category="Quad|Foot Interaction")
 	static void ToggleGripFor(AActor* Quad);
 

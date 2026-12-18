@@ -1,0 +1,20 @@
+import unreal as u
+m=u.load_asset('/Game/UI/MechDirection/M_MechDirection')
+t=u.load_asset('/Game/UI/MechDirection/T_MechDirection')
+ml=u.MaterialEditingLibrary
+ml.delete_all_material_expressions(m)
+s=ml.create_material_expression(m,u.MaterialExpressionTextureSample,-600,0);s.texture=t
+inv=ml.create_material_expression(m,u.MaterialExpressionEyeAdaptationInverse,-200,0)
+names=ml.get_material_expression_input_names(inv)
+assert ml.connect_material_expressions(s,'RGB',inv,str(names[0]))
+one=ml.create_material_expression(m,u.MaterialExpressionConstant,-500,150);one.set_editor_property('r',1.0)
+assert ml.connect_material_expressions(one,'',inv,str(names[1]))
+assert ml.connect_material_property(inv,'',u.MaterialProperty.MP_EMISSIVE_COLOR)
+opacity=ml.create_material_expression(m,u.MaterialExpressionScalarParameter,-500,350);opacity.set_editor_property('parameter_name','DiscOpacity');opacity.set_editor_property('default_value',0.0)
+mul=ml.create_material_expression(m,u.MaterialExpressionMultiply,-200,300)
+assert ml.connect_material_expressions(s,'A',mul,'A')
+assert ml.connect_material_expressions(opacity,'',mul,'B')
+assert ml.connect_material_property(mul,'',u.MaterialProperty.MP_OPACITY)
+ml.recompile_material(m)
+u.EditorAssetLibrary.save_asset('/Game/UI/MechDirection/M_MechDirection')
+u.log('DIRECTION_DISC_FADE_MATERIAL_OK')

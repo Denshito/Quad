@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #include "Components/ActorComponent.h"
 #include "Engine/HitResult.h"
@@ -33,7 +33,13 @@ class QUAD_API UQuadFootStepComponent : public UActorComponent
 	GENERATED_BODY()
 
 public:
+    void CarryPlantedSurface(UPrimitiveComponent* Surface,const FTransform& Before,const FTransform& After);
 	virtual void BeginPlay() override;
+    UFUNCTION(BlueprintCallable, Category="Quad|Controls")
+    void ToggleMovementDamping();
+    UPROPERTY(VisibleAnywhere,BlueprintReadOnly,Transient,Category="Quad|Controls")
+    bool bMovementDampingEnabled=true;
+
 	// Continue only the swings that were active at the moment of handoff.
 	void BeginParking();
 	void EndParking();
@@ -106,6 +112,9 @@ public:
 
 private:
     friend class FQuadPoseTest;
+    bool bDampingKeyHeld=false;
+    bool bCachedCameraLag=false,bOriginalCameraLag=false,bOriginalRotationLag=false;
+
 
     // One shared plan, indexed by physical leg. Never swap it with stick ownership.
     struct FReach
@@ -176,8 +185,11 @@ private:
     TObjectPtr<class UQuadDeckComponent> Deck;
 
 	friend class FQuadLegControlsTest;
+    friend class UQuadSelectedLegComponent;
+    FVector GetOperationForward(const FTransform& BodyTransform, const FVector& SurfaceNormal) const;
 	friend class FQuadTerrainRecoveryTest;
 	friend class FQuadGripControlsTest;
+    friend class FQuadBridgeTest;
 
     static int32 HeadingQuarter(float Degrees);
     int32 ResolveHeadingLeg(int32 LogicalSlot) const;
@@ -294,6 +306,9 @@ private:
  mutable FVector Mode8BodyOffset = FVector::ZeroVector;
  void HandleDualButtonSide(int32 Side, FVector2D Input, bool FrontDown, bool RearDown);
  int32 DualHeldSlot[2] = {INDEX_NONE, INDEX_NONE};
+ int32 SelectionSlots[4] = {INDEX_NONE,INDEX_NONE,INDEX_NONE,INDEX_NONE};
+ bool DualFrontWasDown[2]={false,false};
+ bool DualRearWasDown[2]={false,false};
  int32 GripSlots[4] = {INDEX_NONE, INDEX_NONE, INDEX_NONE, INDEX_NONE};
  int32 DualDriveLeg[2] = {INDEX_NONE, INDEX_NONE};
  bool DualSelectorHeld[2] = {false, false};

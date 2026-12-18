@@ -1,5 +1,10 @@
-#include "QuadDeckComponent.h"
+﻿#include "QuadDeckComponent.h"
 #include "OttoCharacter.h"
+#include "QuadFlat.h"
+#include "QuadFootExamples.h"
+#include "QuadBridgeGroup.h"
+#include "Materials/MaterialInstanceDynamic.h"
+#include "Engine/Texture2D.h"
 #include "Components/BoxComponent.h"
 #include "Components/CapsuleComponent.h"
 #include "Components/SkeletalMeshComponent.h"
@@ -229,6 +234,95 @@ bool UQuadDeckComponent::FindExit(AOttoCharacter* Otto,FVector& Point) const
         FCollisionShape::MakeCapsule(Capsule->GetScaledCapsuleRadius(),Half),Query);
 }
 
+FVector UQuadDeckComponent::PilotRecallPoint() const
+{
+    const FVector Center=Body->GetSocketLocation(TEXT("Pelvis"));
+    return Center-Body->GetUpVector()*40.f;
+}
+
+bool UQuadDeckComponent::GetPilotMarkerPoint(const AOttoCharacter* Otto,FVector& Point,UPrimitiveComponent** Backdrop) const
+{
+    if(!Body || !Otto) return false;
+    const FVector Normal=Body->GetUpVector().GetSafeNormal();
+    const FVector Center=Body->GetSocketLocation(TEXT("Pelvis"));
+    FVector Forward=FVector::VectorPlaneProject(Body->GetSocketLocation(TEXT("cockpit"))-Center,Normal).GetSafeNormal();
+    if(Forward.IsNearlyZero()) Forward=-Body->GetForwardVector();
+    const FVector Right=FVector::CrossProduct(Forward,Normal).GetSafeNormal();
+    const FVector Side=Center+Right*PilotRightOffset*Body->GetComponentScale().GetAbsMax();
+    FCollisionQueryParams Query(SCENE_QUERY_STAT(PilotMarkerWall),false,GetOwner());Query.AddIgnoredActor(Otto);
+    // Flat supports the pilot's feet; its front face must not shift the wall plane.
+    for(TActorIterator<AQuadFlat> It(GetWorld());It;++It) Query.AddIgnoredActor(*It);
+    for(TActorIterator<AQuadFootMechanism> It(GetWorld());It;++It) Query.AddIgnoredActor(*It);
+    for(TActorIterator<AQuadBridgeGroup> It(GetWorld());It;++It) Query.AddIgnoredActor(*It);
+    FHitResult Wall;
+    const bool Hit=GetWorld()->LineTraceSingleByChannel(Wall,Side+Normal*100.f,Side-Normal*1500.f,ECC_Visibility,Query);
+    const FVector PlaneNormal=Otto->GetActorForwardVector().GetSafeNormal2D();
+    const FVector Out=FVector::DotProduct(PlaneNormal,Normal)>=0 ? PlaneNormal : -PlaneNormal;
+    Point=(Hit ? Wall.ImpactPoint : Side-Normal*150.f)+Out*PilotWallOutset;
+    if(Backdrop) *Backdrop=Hit ? Wall.GetComponent() : nullptr;
+    return Hit;
+}
+bool UQuadDeckComponent::FindPilotExit(AOttoCharacter* Otto,FVector& Point) const
+{
+    UPrimitiveComponent* Backdrop=nullptr;
+    if(!GetPilotMarkerPoint(Otto,Point,&Backdrop)) return false;
+    Otto->SetPilotBackdrop(Backdrop);
+    const auto* Capsule=Otto->GetCapsuleComponent();
+    const float Half=Otto->GetClass()->GetDefaultObject<AOttoCharacter>()->GetCapsuleComponent()->GetUnscaledCapsuleHalfHeight()*Capsule->GetShapeScale();
+    FCollisionQueryParams Query(SCENE_QUERY_STAT(DeckExit),false,Otto);Query.AddIgnoredActor(GetOwner());
+    Query.AddIgnoredComponent(Backdrop);
+    return !GetWorld()->OverlapBlockingTestByChannel(Point,FQuat::Identity,ECC_Pawn,
+        FCollisionShape::MakeCapsule(Capsule->GetScaledCapsuleRadius(),Half),Query);
+}
+bool UQuadDeckComponent::IsPilotInMarker(const AOttoCharacter* Otto) const
+{
+    if(!Otto || !Body) return false;
+    FVector Point;GetPilotMarkerPoint(Otto,Point);
+    const FVector Delta=Otto->GetActorLocation()-Point;
+    const FVector Normal=Otto->GetActorForwardVector().GetSafeNormal2D();
+    const FVector Right=FVector::CrossProduct(FVector::UpVector,Normal).GetSafeNormal();
+    return FMath::Abs(FVector::DotProduct(Delta,Normal))<=PilotMarkerHalfSize.X
+        && FMath::Abs(FVector::DotProduct(Delta,Right))<=PilotMarkerHalfSize.Y
+        && FMath::Abs(Delta.Z)<=PilotMarkerHalfSize.Z;
+}
+void UQuadDeckComponent::UpdatePilotMarker(const AOttoCharacter* Otto)
+{
+    if(!PilotMarkerMesh)
+    {
+        auto* Plane=LoadObject<UStaticMesh>(nullptr,TEXT("/Engine/BasicShapes/Plane.Plane"));
+        auto* Material=LoadObject<UMaterialInterface>(nullptr,TEXT("/Game/UI/Pilot/M_PilotMarker.M_PilotMarker"));
+        if(!Plane || !Material) return;
+        PilotMarkerTexture=LoadObject<UTexture2D>(nullptr,TEXT("/Game/UI/Pilot/T_PilotMarker.T_PilotMarker"));
+        PilotRecallTexture=LoadObject<UTexture2D>(nullptr,TEXT("/Game/UI/Pilot/T_PilotRecallMarker.T_PilotRecallMarker"));
+        PilotMarkerMesh=NewObject<UStaticMeshComponent>(GetOwner(),TEXT("PilotLandingMarker"),RF_Transient);
+        PilotMarkerMesh->SetStaticMesh(Plane);PilotMarkerMaterial=UMaterialInstanceDynamic::Create(Material,this);
+        PilotMarkerMesh->SetMaterial(0,PilotMarkerMaterial);PilotMarkerMesh->SetVisibility(false);
+        PilotMarkerMesh->SetCollisionEnabled(ECollisionEnabled::NoCollision);PilotMarkerMesh->SetGenerateOverlapEvents(false);
+        PilotMarkerMesh->SetCastShadow(false);PilotMarkerMesh->SetCanEverAffectNavigation(false);
+        PilotMarkerMesh->SetTranslucentSortPriority(0);PilotMarkerMesh->RegisterComponent();
+    }
+    const bool PreviouslyVisible=bPilotMarkerVisible;bPilotMarkerVisible=false;
+    if(!Otto) { PilotMarkerMesh->SetVisibility(false);return; }
+    FVector Point;GetPilotMarkerPoint(Otto,Point);
+    const bool Recall=Otto->IsAvailableForRecall() && IsPilotInMarker(Otto);
+    bool NearFlat=false;
+    for(TActorIterator<AQuadFlat> It(GetWorld());It && !NearFlat;++It) NearFlat=It->ContainsMarker(Point);
+    const bool Preview=bPilotPreview && !Otto->IsAvailableForRecall();
+    bPilotMarkerVisible=Preview || Recall || NearFlat;
+    if(!bPilotMarkerVisible) {PilotMarkerMesh->SetVisibility(false);return;}
+    if(!PreviouslyVisible) PilotMarkerStart=GetWorld()->GetTimeSeconds();
+    const bool Blink=!Preview && !Recall;
+    const float Opacity=!Blink || FMath::Fmod(GetWorld()->GetTimeSeconds()-PilotMarkerStart,.8)<.4 ? 1.f : 0.f;
+    PilotMarkerMaterial->SetTextureParameterValue(TEXT("MarkerTexture"),Preview ? PilotMarkerTexture.Get() : PilotRecallTexture.Get());
+    PilotMarkerMaterial->SetScalarParameterValue(TEXT("MarkerOpacity"),Opacity);
+    PilotMarkerMesh->SetVisibility(Opacity>0.f);
+    const FVector Normal=Otto->GetActorForwardVector().GetSafeNormal2D();
+    const FVector Out=FVector::DotProduct(Normal,Body->GetUpVector())>=0 ? Normal : -Normal;
+    const FVector DisplayPoint=Point-Out*MarkerBehindPilot;
+    PilotMarkerMesh->SetWorldLocationAndRotation(DisplayPoint,FRotationMatrix::MakeFromYZ(-FVector::UpVector,Normal).ToQuat());
+    PilotMarkerMesh->SetWorldScale3D(FVector(PilotMarkerHalfSize.Y*2.f*PilotMarkerVisualScale/100.f,PilotMarkerHalfSize.Z*2.f*PilotMarkerVisualScale/100.f,1));
+}
+
 void UQuadDeckComponent::TickComponent(float Dt,ELevelTick Type,FActorComponentTickFunction* Tick)
 {
     Super::TickComponent(Dt,Type,Tick);
@@ -278,4 +372,13 @@ void UQuadDeckComponent::TickComponent(float Dt,ELevelTick Type,FActorComponentT
         }
     }
     Place();
+    const AOttoCharacter* MarkerPilot=nullptr;
+    for(TActorIterator<AOttoCharacter> It(GetWorld());It;++It) {MarkerPilot=*It;break;}
+    UpdatePilotMarker(MarkerPilot);
+}
+
+void UQuadDeckComponent::CarrySupport(const FVector& Delta)
+{
+    if (!bParked) return;
+    Rest.AddToTranslation(Delta);Last.AddToTranslation(Delta);
 }

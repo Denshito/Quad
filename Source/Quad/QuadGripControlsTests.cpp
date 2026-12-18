@@ -1,8 +1,13 @@
-#if WITH_DEV_AUTOMATION_TESTS
+﻿#if WITH_DEV_AUTOMATION_TESTS
 
 #include "QuadFootStepComponent.h"
 #include "QuadFootInteractionComponent.h"
 #include "QuadFootExamples.h"
+#include "QuadTube1.h"
+#include "QuadTube3.h"
+#include "QuadButtonPromptZone.h"
+#include "QuadSlot.h"
+#include "PhysicsEngine/BodySetup.h"
 #include "Misc/AutomationTest.h"
 #include "Engine/World.h"
 #include "EnhancedPlayerInput.h"
@@ -71,6 +76,13 @@ bool FQuadGripControlsTest::RunTest(const FString& Parameters)
         Actor->DispatchBeginPlay();
         return Actor;
     };
+    TestTrue(TEXT("Mech starts with existing movement damping"),Step->bMovementDampingEnabled);
+    Key(EKeys::RightMouseButton,true);Frame();
+    TestFalse(TEXT("Actual mouse right press disables damping"),Step->bMovementDampingEnabled);
+    Frame();TestFalse(TEXT("Holding right mouse does not toggle repeatedly"),Step->bMovementDampingEnabled);
+    Key(EKeys::RightMouseButton,false);Frame();Key(EKeys::RightMouseButton,true);Frame();
+    TestTrue(TEXT("Next right press restores original damping"),Step->bMovementDampingEnabled);
+    Key(EKeys::RightMouseButton,false);Frame();
     // Use actual collision geometry and the actual raw gamepad polling path.
     auto* Left = Fixture(2, EQuadMechanismKind::Slider);
     auto* Right = Fixture(1, EQuadMechanismKind::Hinge);
@@ -288,6 +300,123 @@ bool FQuadGripControlsTest::RunTest(const FString& Parameters)
     Step->HandleDualButtonSide(1, FVector2D(0.9,0), true, false);
     TestTrue(TEXT("Repossessed foot can aim again"), !Step->AimInput.IsNearlyZero());
     Step->SwapDualState();
+    // Tube regression: use the actual camera-facing flat collision surface and
+    // the same LB + L3 landing/interaction route used by Hinge.
+    Box->GetOwner()->Destroy();
+    for (FKey K : {EKeys::Gamepad_LeftShoulder,EKeys::Gamepad_RightShoulder,EKeys::Gamepad_LeftThumbstick,EKeys::Gamepad_RightThumbstick}) Key(K,false);
+    Frame();
+    Step->InitializeFootSteps(Mesh);
+    auto* Tube=World->SpawnActor<AQuadTube1>();
+    Tube->SetActorScale3D(FVector(.1,2.f,1.f));
+    const FVector TubeNormal=Step->Legs[2].Normal;
+    const FQuat TubeRotation=FQuat::FindBetweenNormals(FVector::ForwardVector,TubeNormal);
+    Tube->SetActorRotation(TubeRotation);
+    const FVector TubeSole=Step->Legs[2].Planted.TransformPosition(Step->Legs[2].LocalSole);
+    Tube->SetActorLocation(TubeSole-TubeNormal*10.f-TubeRotation.GetAxisY()*30.f);
+    Tube->DispatchBeginPlay();
+    FHitResult TubeHit;
+    auto* TubeSetup=Tube->GetMechanismBody()->GetBodySetup();
+    AddInfo(FString::Printf(TEXT("Tube collision setup boxes=%d convex=%d traceflag=%d bodyvalid=%d"),TubeSetup->AggGeom.BoxElems.Num(),TubeSetup->AggGeom.ConvexElems.Num(),int32(TubeSetup->CollisionTraceFlag),Tube->GetMechanismBody()->GetBodyInstance()->IsValidBodyInstance()));
+
+    AddInfo(FString::Printf(TEXT("Tube diagnostic sole=%s normal=%s body=%s bounds=%s collision=%d visibility=%d"),*TubeSole.ToString(),*TubeNormal.ToString(),*Tube->GetMechanismBody()->GetComponentTransform().ToString(),*Tube->GetMechanismBody()->Bounds.BoxExtent.ToString(),int32(Tube->GetMechanismBody()->GetCollisionEnabled()),int32(Tube->GetMechanismBody()->GetCollisionResponseToChannel(ECC_Visibility))));
+    TestTrue(TEXT("Tube front face is a valid foot landing surface"),Step->ProbeSurface(TubeSole,TubeNormal,TubeHit));
+    AddInfo(FString::Printf(TEXT("Tube hit actor=%s component=%s point=%s normal=%s penetrating=%d"),*GetNameSafe(TubeHit.GetActor()),*GetNameSafe(TubeHit.GetComponent()),*TubeHit.ImpactPoint.ToString(),*TubeHit.ImpactNormal.ToString(),TubeHit.bStartPenetrating));
+    TestTrue(TEXT("Foot probe hits physical tube, never the pilot support proxy"),TubeHit.GetComponent()==Tube->GetMechanismBody());
+    TestTrue(TEXT("Tube has the same flat facing normal as Hinge"),TubeHit.ImpactNormal.Dot(TubeNormal)>.999);
+    auto* Hint=World->SpawnActor<AQuadButtonPromptZone>();Hint->bL3R3=true;Hint->RegionExtent=FVector(10000);Hint->OnConstruction(Hint->GetActorTransform());
+    auto* RemoteHint=World->SpawnActor<AQuadButtonPromptZone>();RemoteHint->bL3R3=true;RemoteHint->SetActorLocation(FVector(1e7));
+    Key(EKeys::Gamepad_LeftShoulder,true);Frame();Settle(0);
+    TestFalse(TEXT("First foot selection does not trigger L3R3 hint"),Hint->HasTriggered());
+    Key(EKeys::Gamepad_LeftShoulder,false);Frame();Settle(0);
+    TestFalse(TEXT("Automatic tube grip alone does not trigger hint"),Hint->HasTriggered());
+    TestTrue(TEXT("Normal landing automatically grips Tube1 without L3"),Interaction->Feet[2].bContact && Interaction->GetGripMode(2)==EQuadGripMode::Anchored);
+    TestEqual(TEXT("Automatic grip retains its left selector ownership"),Step->GripSlots[2],3);
+    Key(EKeys::Gamepad_LeftShoulder,true);Frame();
+    TestEqual(TEXT("Reselecting automatically gripped Tube drives the same foot"),Step->DualDriveLeg[0],2);
+    TestTrue(TEXT("Second selection of tube-interacting foot triggers hint"),Hint->HasTriggered());
+    TestFalse(TEXT("Tube reselection outside hint range does not trigger"),RemoteHint->HasTriggered());
+    Hint->Tick(2.1f);TestFalse(TEXT("L3R3 hint disables detection after one full display"),Hint->IsActorTickEnabled());
+    AQuadButtonPromptZone::NotifyTubeFootReselected(Robot);TestFalse(TEXT("Consumed hint cannot restart"),Hint->IsActorTickEnabled());
+    if (Interaction->GetGripMode(2)==EQuadGripMode::Anchored)
+    {
+        auto& Foot=Interaction->Feet[2];
+        const FVector Axis=Tube->GetGripMotionAxis_Implementation(Foot.GripContact,Foot.GripID,Foot.GripTarget.TransformPosition(Step->Legs[2].LocalSole));
+        const FQuat Before=Tube->GetMechanismBody()->GetComponentQuat();
+        for (int32 i=0;i<30;++i)
+        {
+            Interaction->DriveGrip(2,Axis*140.f,1.f/60.f,*Mesh);
+            World->Tick(LEVELTICK_All,1.f/60.f);
+        }
+        TestTrue(TEXT("Gripped Tube1 responds to hinge rotation input in physics"),Before.AngularDistance(Tube->GetMechanismBody()->GetComponentQuat())>.001);
+    }
+    // A real slot overlap latches the hinge and cancels any current grip.
+    auto* Slot=World->SpawnActor<AQuadSlot>();
+    Slot->SetActorLocationAndRotation(Tube->GetActorLocation(),Tube->GetActorRotation());
+    const FTransform BeforeLock=Tube->GetMechanismBody()->GetComponentTransform();
+    const FQuadFootContact SavedTubeContact=Interaction->Feet[2].GripContact;
+    Slot->Tick(1.f/60);
+    TestTrue(TEXT("Contact with Slot locks Hinge-derived Tube"),Tube->bSlotLocked);
+    TestFalse(TEXT("Locked hinge no longer simulates physics"),Tube->GetMechanismBody()->IsSimulatingPhysics());
+    TestTrue(TEXT("Slot preserves the exact hinge pose"),BeforeLock.Equals(Tube->GetMechanismBody()->GetComponentTransform(),.001));
+    TestTrue(TEXT("Slot clears an existing foot interaction immediately"),Interaction->GetGripMode(2)==EQuadGripMode::None);
+    TestTrue(TEXT("Locked hinge rejects further grip requests"),Tube->TryBeginGrip_Implementation(SavedTubeContact,99).Mode==EQuadGripMode::None);
+    TestTrue(TEXT("Locked hinge keeps ordinary visibility collision"),Tube->GetMechanismBody()->GetCollisionResponseToChannel(ECC_Visibility)==ECR_Block);
+    for (int32 i=0;i<10;++i) World->Tick(LEVELTICK_All,1.f/60);
+    TestTrue(TEXT("Locked hinge remains fixed across physics ticks"),BeforeLock.Equals(Tube->GetMechanismBody()->GetComponentTransform(),.001));
+    Key(EKeys::Gamepad_LeftShoulder,false);Key(EKeys::Gamepad_LeftThumbstick,false);Frame();
+    Step->InitializeFootSteps(Mesh);
+    Key(EKeys::Gamepad_LeftShoulder,true);Key(EKeys::Gamepad_LeftThumbstick,true);Frame();Settle(0);
+    TestTrue(TEXT("Locked hinge accepts normal landing without interaction"),Interaction->Feet[2].bContact && Interaction->Feet[2].Contact.Hit.GetComponent()==Tube->GetMechanismBody() && Interaction->GetGripMode(2)==EQuadGripMode::None);
+    auto* NonHinge=World->SpawnActor<AQuadFootMechanism>();
+    NonHinge->Kind=EQuadMechanismKind::Slider;NonHinge->SetActorLocation(Slot->GetActorLocation());
+    Slot->Tick(1.f/60);
+    TestFalse(TEXT("Slot does not lock sliders"),NonHinge->bSlotLocked);
+    Key(EKeys::Gamepad_LeftShoulder,false);Key(EKeys::Gamepad_LeftThumbstick,false);Frame();
+    Step->InitializeFootSteps(Mesh);
+    auto* RightTube=World->SpawnActor<AQuadTube1>();RightTube->SetActorScale3D(FVector(.1,2.f,1.f));
+    const FVector RightNormal=Step->Legs[1].Normal;
+    const FQuat RightRotation=FQuat::FindBetweenNormals(FVector::ForwardVector,RightNormal);
+    const FVector RightSole=Step->Legs[1].Planted.TransformPosition(Step->Legs[1].LocalSole);
+    RightTube->SetActorRotation(RightRotation);RightTube->SetActorLocation(RightSole-RightNormal*10.f-RightRotation.GetAxisY()*30.f);RightTube->DispatchBeginPlay();
+    Key(EKeys::Gamepad_RightShoulder,true);Frame();Settle(1);
+    Key(EKeys::Gamepad_RightShoulder,false);Frame();Settle(1);
+    TestTrue(TEXT("Right normal landing auto-grips Tube without R3"),Interaction->GetGripMode(1)==EQuadGripMode::Anchored);
+    TestEqual(TEXT("Right automatic grip retains right selector"),Step->GripSlots[1],2);
+    Key(EKeys::Gamepad_RightShoulder,true);Frame();
+    TestEqual(TEXT("Right reselect drives the automatically gripped foot"),Step->DualDriveLeg[1],1);
+    Key(EKeys::Gamepad_RightShoulder,false);Key(EKeys::Gamepad_RightThumbstick,false);Frame();
+    Step->InitializeFootSteps(Mesh);Tube->Destroy();RightTube->Destroy();Slot->Destroy();NonHinge->Destroy();
+    Mesh->AddWorldRotation(FRotator(0,0,90));Step->InitializeFootSteps(Mesh); // Tube3 operates on a vertical wall.
+    auto* SlideTube=World->SpawnActor<AQuadTube3>();SlideTube->SetActorScale3D(FVector(.1,2,1));
+    const FVector SlideNormal=Step->Legs[2].Normal;
+    const FQuat SlideRotation=FQuat::FindBetweenNormals(FVector::ForwardVector,SlideNormal);
+    const FVector SlideSole=Step->Legs[2].Planted.TransformPosition(Step->Legs[2].LocalSole);
+    SlideTube->SetActorRotation(SlideRotation);SlideTube->SetActorLocation(SlideSole-SlideNormal*10.f-SlideRotation.GetAxisY()*30.f);SlideTube->DispatchBeginPlay();
+    Key(EKeys::Gamepad_LeftShoulder,true);Frame();Settle(0);
+    Key(EKeys::Gamepad_LeftShoulder,false);Frame();Settle(0);
+    TestTrue(TEXT("Normal landing auto-grips Tube3 without pressing L3"),Interaction->GetGripMode(2)==EQuadGripMode::Anchored && Interaction->Feet[2].GripContact.Hit.GetActor()==SlideTube);
+    auto* SlideSlot=World->SpawnActor<AQuadSlot>();SlideSlot->SetActorLocationAndRotation(SlideTube->GetActorLocation(),SlideTube->GetActorRotation());SlideSlot->Tick(1.f/60.f);
+    TestTrue(TEXT("Slot locks Tube3 and releases foot interaction"),SlideTube->bSlotLocked && Interaction->GetGripMode(2)==EQuadGripMode::None);
+    Key(EKeys::Gamepad_LeftShoulder,false);Key(EKeys::Gamepad_LeftThumbstick,false);Frame();Step->InitializeFootSteps(Mesh);
+    Key(EKeys::Gamepad_LeftShoulder,true);Frame();Settle(0);Key(EKeys::Gamepad_LeftShoulder,false);Frame();Settle(0);
+    TestTrue(TEXT("Ordinary landing on locked Tube3 stays a normal surface"),SlideTube->bSlotLocked && Interaction->GetGripMode(2)==EQuadGripMode::None && Interaction->Feet[2].bContact);
+    Key(EKeys::Gamepad_LeftShoulder,true);Frame();Key(EKeys::Gamepad_LeftThumbstick,true);Frame();Settle(0);
+    TestTrue(TEXT("Selector plus L3 can re-grip a slot-locked Tube3"),SlideTube->bSlotLocked && Interaction->GetGripMode(2)==EQuadGripMode::Anchored);
+    for(int32 Cycle=0;Cycle<3;++Cycle)
+    {
+        Interaction->DriveGrip(2,FVector::UpVector*160,.2f,*Mesh);
+        Interaction->DriveGrip(2,-FVector::UpVector*160,.4f,*Mesh);
+        SlideSlot->Tick(0);
+        TestFalse(TEXT("Actual foot interaction unlocks Tube3 on every cycle"),SlideTube->bSlotLocked);
+        auto* SlideBody=SlideTube->GetMechanismBody();const FVector AtSlot=SlideSlot->GetActorLocation();
+        SlideBody->SetWorldLocation(AtSlot+SlideRotation.GetAxisY()*1000,false,nullptr,ETeleportType::TeleportPhysics);SlideTube->Tick(0);
+        SlideBody->SetWorldLocation(AtSlot,false,nullptr,ETeleportType::TeleportPhysics);SlideSlot->Tick(0);
+        TestTrue(TEXT("Relock releases the actual foot interaction every cycle"),SlideTube->bSlotLocked && Interaction->GetGripMode(2)==EQuadGripMode::None);
+        Key(EKeys::Gamepad_LeftShoulder,false);Key(EKeys::Gamepad_LeftThumbstick,false);Frame();Step->InitializeFootSteps(Mesh);
+        Key(EKeys::Gamepad_LeftShoulder,true);Frame();Settle(0);Key(EKeys::Gamepad_LeftShoulder,false);Frame();Settle(0);
+        Key(EKeys::Gamepad_LeftShoulder,true);Frame();Key(EKeys::Gamepad_LeftThumbstick,true);Frame();Settle(0);
+        TestTrue(TEXT("Selector and L3 re-grip after every relock"),Interaction->GetGripMode(2)==EQuadGripMode::Anchored);
+    }
     World->DestroyWorld(false);
     GEngine->DestroyWorldContext(World);
     return true;

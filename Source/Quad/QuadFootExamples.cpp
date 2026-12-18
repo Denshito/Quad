@@ -1,4 +1,5 @@
 #include "QuadFootExamples.h"
+#include "QuadFootInteractionComponent.h"
 
 #include "Components/BoxComponent.h"
 #include "Components/StaticMeshComponent.h"
@@ -170,6 +171,11 @@ void AQuadFootMechanism::UpdateDebugLabel() const
 	{
 		return;
 	}
+    if (bSlotLocked)
+    {
+        SetDebugLabel(DebugLabel,TEXT("HINGE\nLOCKED"),FColor::Orange);
+        return;
+    }
 	const bool bHeld = GrippingQuad.IsValid();
 	if (Kind == EQuadMechanismKind::Detachable)
 	{
@@ -196,7 +202,7 @@ bool AQuadFootMechanism::OwnsGrip(const FQuadFootContact& Contact, const int32 I
 FQuadGrip AQuadFootMechanism::TryBeginGrip_Implementation(const FQuadFootContact& Contact, const int32 GripID)
 {
 	FQuadGrip Result;
-	if (GrippingQuad.IsValid() || Contact.Hit.GetComponent() != Body || !IsValid(Contact.Quad))
+	if (bSlotLocked || GrippingQuad.IsValid() || Contact.Hit.GetComponent() != Body || !IsValid(Contact.Quad))
 	{
 		return Result;
 	}
@@ -232,7 +238,7 @@ FVector AQuadFootMechanism::GetGripMotionAxis_Implementation(const FQuadFootCont
 EQuadGripMode AQuadFootMechanism::DriveGrip_Implementation(const FQuadFootContact& Contact, const int32 GripID,
 	const FVector WorldVelocity, const float DeltaSeconds)
 {
-	if (!OwnsGrip(Contact, GripID) || !IsValid(Body))
+	if (bSlotLocked || !OwnsGrip(Contact, GripID) || !IsValid(Body))
 	{
 		return EQuadGripMode::None;
 	}
@@ -299,4 +305,23 @@ void AQuadFootMechanism::EndGrip_Implementation(const FQuadFootContact& Contact,
 			Body->SetSimulatePhysics(true);
 		}
 	}
+}
+
+bool AQuadFootMechanism::LockAtSlot()
+{
+    if (Kind!=EQuadMechanismKind::Hinge || bSlotLocked || !IsValid(Body)) return false;
+    bSlotLocked=true;
+    // Freeze the exact physical pose, without snapping to the slot or the initial angle.
+    const FTransform LockedPose=Body->GetComponentTransform();
+    Body->SetPhysicsLinearVelocity(FVector::ZeroVector);
+    Body->SetPhysicsAngularVelocityInRadians(FVector::ZeroVector);
+    Constraint->BreakConstraint();
+    Body->SetSimulatePhysics(false);
+    Body->SetWorldTransform(LockedPose,false,nullptr,ETeleportType::TeleportPhysics);
+    if (AActor* Quad=GrippingQuad.Get())
+        if (auto* Interaction=Quad->FindComponentByClass<UQuadFootInteractionComponent>())
+            Interaction->EndGripsForLockedReceiver(this);
+    GrippingQuad.Reset();GrippingLeg=INDEX_NONE;CurrentGripID=0;
+    UpdateDebugLabel();
+    return true;
 }

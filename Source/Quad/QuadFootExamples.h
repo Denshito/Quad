@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #include "GameFramework/Actor.h"
 #include "QuadFootInteractable.h"
@@ -61,6 +61,10 @@ public:
 	AQuadFootMechanism();
 	void BeginPlay() override;
 	void Tick(float DeltaSeconds) override;
+    UStaticMeshComponent* GetMechanismBody() const { return Body; }
+    virtual bool LockAtSlot();
+    UPROPERTY(Transient, BlueprintReadOnly, Category="Foot Mechanism")
+    bool bSlotLocked = false;
 
 	FQuadGrip TryBeginGrip_Implementation(const FQuadFootContact& Contact, int32 GripID) override;
 	FVector GetGripMotionAxis_Implementation(const FQuadFootContact& Contact, int32 GripID, FVector GrabPoint) override;

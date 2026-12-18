@@ -1,4 +1,4 @@
-#include "QuadCameraFollowComponent.h"
+﻿#include "QuadCameraFollowComponent.h"
 
 #include "Camera/CameraComponent.h"
 #include "Components/SkeletalMeshComponent.h"
@@ -23,6 +23,14 @@ void UQuadCameraFollowComponent::BeginPlay()
 	Mesh = GetOwner()->FindComponentByClass<USkeletalMeshComponent>();
 	SpringArm = GetOwner()->FindComponentByClass<USpringArmComponent>();
 	UCameraComponent* Camera = GetOwner()->FindComponentByClass<UCameraComponent>();
+    if(Camera)
+    {
+        auto& Post=Camera->PostProcessSettings;
+        Post.bOverride_AutoExposureMinBrightness=Post.bOverride_AutoExposureMaxBrightness=true;
+        Post.AutoExposureMinBrightness=Post.AutoExposureMaxBrightness=0.f;
+        Post.bOverride_AutoExposureBias=true;Post.AutoExposureBias=0.f;
+        Camera->PostProcessBlendWeight=1.f;
+    }
 	if (!Mesh || !SpringArm || !Camera || Mesh->GetBoneIndex(PelvisBone) == INDEX_NONE ||
 		Camera->GetAttachParent() != SpringArm)
 	{

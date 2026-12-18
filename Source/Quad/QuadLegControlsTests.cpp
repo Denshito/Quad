@@ -314,7 +314,26 @@ bool FQuadLegControlsTest::RunTest(const FString& Parameters)
         }
     }
     World->DestroyWorld(false);
-	return true;
+	    auto* HeadingUI = MakeStep();
+    HeadingUI->Legs[0].NominalContact = FVector(100,100,0);
+    HeadingUI->Legs[1].NominalContact = FVector(-100,100,0);
+    HeadingUI->Legs[2].NominalContact = FVector(-100,-100,0);
+    HeadingUI->Legs[3].NominalContact = FVector(100,-100,0);
+    const FVector Expected[] = {FVector(-1,0,0),FVector(0,-1,0),FVector(1,0,0),FVector(0,1,0)};
+    for (int32 Turn=0; Turn<4; ++Turn)
+    {
+        HeadingUI->HeadingTurn = Turn;
+        TestTrue(TEXT("UI arrow points between mapped LB and RB for each quarter"),
+            HeadingUI->GetOperationForward(FTransform::Identity,FVector::UpVector).Equals(Expected[Turn],0.001));
+    }
+    HeadingUI->HeadingTurn = 0;
+    const FTransform Rotated(FQuat(FVector::UpVector,FMath::DegreesToRadians(20.0f)));
+    TestTrue(TEXT("Arrow follows continuous body rotation within a control sector"),
+        HeadingUI->GetOperationForward(Rotated,FVector::UpVector).Equals(Rotated.TransformVectorNoScale(Expected[0]),0.001));
+    HeadingUI->Legs[2].Contact = FVector(9000,8000,7000);
+    TestTrue(TEXT("Moving an individual foot does not steer the UI arrow"),
+        HeadingUI->GetOperationForward(FTransform::Identity,FVector::UpVector).Equals(Expected[0],0.001));
+    return true;
 }
 
 #endif

@@ -1,4 +1,4 @@
-#if WITH_DEV_AUTOMATION_TESTS
+﻿#if WITH_DEV_AUTOMATION_TESTS
 #include "QuadFootStepComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Engine/World.h"
@@ -84,6 +84,22 @@ bool FQuadPoseTest::RunTest(const FString&)
     S->AimInput.X=-1;
     S->PredictFeet(Dt,150);
     TestTrue(TEXT("Retreat remains free"),S->Plan.Filtered[1].Y<-149);
+    S->ActiveLegID=INDEX_NONE;S->Phase=EQuadFootPhase::Planted;S->bFootAirborne=false;
+    S->OtherSwing={};S->bMode8BodyCalibrated=false;S->Mesh->SetWorldTransform(Origin);
+    for(int32 i=0;i<4;++i)
+    {
+        auto& L=S->Legs[i];L.Contact=L.NominalContact=L.HipLocal+L.RadialLocal*120-FVector::UpVector*80;
+        L.Planted=FTransform(L.Contact);
+    }
+    FTransform Desired;S->BuildMode8BodyTarget(Origin,Desired);
+    for(auto& L:S->Legs){L.Contact.Y+=10;L.Planted=FTransform(L.Contact);}
+    TestTrue(TEXT("Translated supports produce a body target"),S->BuildMode8BodyTarget(Origin,Desired));
+    const FTransform Damped=S->FollowTerrain(Origin,Dt);
+    TestTrue(TEXT("Existing damping approaches rather than snaps to target"),Damped.GetLocation().Size()>0 && !Damped.Equals(Desired,.01));
+    S->ToggleMovementDamping();
+    TestTrue(TEXT("Undamped body reaches valid target in one frame"),S->FollowTerrain(Origin,Dt).Equals(Desired,.01));
+    S->ToggleMovementDamping();
+    TestTrue(TEXT("Restoring damping restores original follow response"),S->FollowTerrain(Origin,Dt).Equals(Damped,.01));
     return true;
 }
 #endif

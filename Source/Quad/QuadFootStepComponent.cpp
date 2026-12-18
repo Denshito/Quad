@@ -1,5 +1,6 @@
-#include "QuadFootStepComponent.h"
+﻿#include "QuadFootStepComponent.h"
 #include "QuadDeckComponent.h"
+#include "GameFramework/SpringArmComponent.h"
 #include "Engine/SkeletalMesh.h"
 
 #include "Components/PrimitiveComponent.h"
@@ -13,6 +14,9 @@
 #include "Math/RotationMatrix.h"
 #include "QuadIKMathLibrary.h"
 #include "QuadFootInteractionComponent.h"
+#include "QuadTube1.h"
+#include "QuadTube3.h"
+#include "QuadButtonPromptZone.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogQuadFootStep, Log, All);
 
@@ -150,6 +154,9 @@ bool UQuadFootStepComponent::InitializeFootSteps(USkeletalMeshComponent* Skeleta
     DualPlantLatch[0] = DualPlantLatch[1] = false;
     GripLandingSlot = INDEX_NONE;
     for (int32& Slot : GripSlots) Slot = INDEX_NONE;
+    for (int32& Slot : SelectionSlots) Slot = INDEX_NONE;
+    for(bool& Down:DualFrontWasDown) Down=false;
+    for(bool& Down:DualRearWasDown) Down=false;
 	ActiveLegID = FocusedLegID = LastRequestedID = INDEX_NONE;
 	ControlMode = EQuadLegControlMode::DualDirectButtons;
 	bControlLandingRequested = false;
@@ -199,6 +206,9 @@ bool UQuadFootStepComponent::InitializeFootSteps(USkeletalMeshComponent* Skeleta
     DualPlantLatch[0] = DualPlantLatch[1] = false;
     GripLandingSlot = INDEX_NONE;
     for (int32& Slot : GripSlots) Slot = INDEX_NONE;
+    for (int32& Slot : SelectionSlots) Slot = INDEX_NONE;
+    for(bool& Down:DualFrontWasDown) Down=false;
+    for(bool& Down:DualRearWasDown) Down=false;
 			return false;
 		}
 
@@ -231,6 +241,7 @@ bool UQuadFootStepComponent::InitializeFootSteps(USkeletalMeshComponent* Skeleta
 			Leg.Contact = Hit.ImpactPoint;
 			Leg.Normal = Hit.ImpactNormal;
 			Leg.Planted = MakeContactPose(Leg, Leg.Contact, Leg.Normal);
+            Leg.LastConfirmedHit=Hit;
 		}
 	}
 	if (Interaction)
@@ -323,6 +334,16 @@ int32 UQuadFootStepComponent::ResolveHeadingLeg(int32 LogicalSlot) const
     // Logical slots clockwise: left-front, right-front, right-rear, left-rear.
     static const int32 PhysicalLegs[] = {3, 0, 1, 2};
     return PhysicalLegs[(LogicalSlot + HeadingTurn % 4 + 4) % 4];
+}
+
+FVector UQuadFootStepComponent::GetOperationForward(const FTransform& BodyTransform, const FVector& SurfaceNormal) const
+{
+    if (Legs.Num() != 4) return FVector::ZeroVector;
+    // Use the exact logical slots selected by LB/RB, not a guessed model forward axis.
+    // Reference contacts avoid arrow jitter while the player moves an individual foot.
+    const FVector Upper = (Legs[ResolveHeadingLeg(3)].NominalContact + Legs[ResolveHeadingLeg(2)].NominalContact) * 0.5;
+    const FVector Lower = (Legs[ResolveHeadingLeg(0)].NominalContact + Legs[ResolveHeadingLeg(1)].NominalContact) * 0.5;
+    return FVector::VectorPlaneProject(BodyTransform.TransformVectorNoScale(Upper - Lower), SurfaceNormal).GetSafeNormal();
 }
 
 void UQuadFootStepComponent::UpdateHeadingMapping()
@@ -1018,6 +1039,9 @@ void UQuadFootStepComponent::SwapDualState()
 
 void UQuadFootStepComponent::HandleDualButtonSide(int32 Side, FVector2D Input, bool FrontDown, bool RearDown)
 {
+    const bool FrontPressed=FrontDown && !DualFrontWasDown[Side];
+    const bool RearPressed=RearDown && !DualRearWasDown[Side];
+    DualFrontWasDown[Side]=FrontDown;DualRearWasDown[Side]=RearDown;
     DualDriveLeg[Side] = INDEX_NONE;
     DualSelectorHeld[Side] = false;
     const int32 PreviousSlot = DualHeldSlot[Side];
@@ -1079,9 +1103,12 @@ void UQuadFootStepComponent::HandleDualButtonSide(int32 Side, FVector2D Input, b
                 FocusedLegID = Leg;
                 UpdateFootAimInput(SideInput);
                 DualDriveLeg[Side] = Leg;
+                if(((Slot==3 || Slot==2) ? FrontPressed : RearPressed) && Interaction->IsGrippingTube(Leg))
+                    AQuadButtonPromptZone::NotifyTubeFootReselected(Cast<APawn>(GetOwner()));
                 return;
             }
             DualHeldSlot[Side] = Slot;
+            SelectionSlots[Leg] = Slot;
             BeginFootSelection(Leg);
         }
     }
@@ -1160,6 +1187,9 @@ void UQuadFootStepComponent::AdvanceDualFeet(float DeltaSeconds, float LiftClear
         return;
     }
     if (!PC->IsLocalController()) return;
+    const bool DampingKeyDown=PC->IsInputKeyDown(EKeys::RightMouseButton);
+    if(DampingKeyDown && !bDampingKeyHeld) ToggleMovementDamping();
+    bDampingKeyHeld=DampingKeyDown;
     UpdateHeadingMapping();
     const FVector2D Inputs[] = {
         {PC->GetInputAnalogKeyState(EKeys::Gamepad_LeftX), PC->GetInputAnalogKeyState(EKeys::Gamepad_LeftY)},
@@ -1533,9 +1563,20 @@ void UQuadFootStepComponent::AdvanceSubstep(const float DeltaSeconds, const floa
 		CandidateValid = false;
         if (Interaction)
             Interaction->CommitContact(LandedLeg, Leg.LastConfirmedHit);
-        if (GripLandingSlot != INDEX_NONE)
+        int32 LandingGripSlot = GripLandingSlot;
+        const auto* Tube = Cast<AQuadTube1>(Leg.LastConfirmedHit.GetActor());
+        const auto* SlideTube=Cast<AQuadTube3>(Leg.LastConfirmedHit.GetActor());
+        if (LandingGripSlot == INDEX_NONE && ((Tube && !Tube->bSlotLocked) || (SlideTube && !SlideTube->bSlotLocked)))
         {
-            const int32 Slot = GripLandingSlot;
+            // Remember the selecting side even if heading remaps while the foot is airborne.
+            LandingGripSlot = SelectionSlots[LandedLeg];
+            if (LandingGripSlot == INDEX_NONE)
+                for (int32 Slot=0;Slot<4;++Slot)
+                    if (ResolveHeadingLeg(Slot)==LandedLeg) { LandingGripSlot=Slot; break; }
+        }
+        if (LandingGripSlot != INDEX_NONE)
+        {
+            const int32 Slot = LandingGripSlot;
             const int32 Side = (Slot == 3 || Slot == 0) ? 0 : 1;
             if (Interaction)
                 Interaction->BeginGrip(LandedLeg, Leg.Planted, *Mesh);
@@ -1654,7 +1695,7 @@ FTransform UQuadFootStepComponent::FollowTerrain(const FTransform& Current,float
     if (!BuildMode8BodyTarget(Current, Desired)) return Current;
     Desired.SetScale3D(Current.GetScale3D());
 
-	float Alpha = 1.0f - FMath::Exp(-10.0f * Dt);
+	float Alpha = bMovementDampingEnabled ? 1.0f - FMath::Exp(-10.0f * Dt) : 1.0f;
 	for (int32 Attempt = 0; Attempt < 6; ++Attempt, Alpha *= 0.5f)
 	{
 		FTransform Next;
@@ -1720,4 +1761,45 @@ TArray<FVector> UQuadFootStepComponent::GetNominalContacts() const
 		Contacts.Add(Leg.NominalContact);
 	}
 	return Contacts;
+}
+
+void UQuadFootStepComponent::CarryPlantedSurface(UPrimitiveComponent* Surface,const FTransform& Before,const FTransform& After)
+{
+    int32 Carried=0;
+    for (int32 Index=0;Index<Legs.Num();++Index)
+    {
+        FLeg& Leg=Legs[Index];
+        if (Leg.LastConfirmedHit.GetComponent()!=Surface || (Index==ActiveLegID && bFootAirborne) ||
+            (Index==OtherSwing.ActiveLegID && OtherSwing.bFootAirborne)) continue;
+        if (Interaction && (Interaction->GetGripMode(Index)!=EQuadGripMode::None || Interaction->Feet[Index].bNeedsLanding)) continue;
+        Leg.Planted=Leg.Planted.GetRelativeTransform(Before)*After;
+        Leg.Contact=After.TransformPosition(Before.InverseTransformPosition(Leg.Contact));
+        Leg.Normal=After.TransformVectorNoScale(Before.InverseTransformVectorNoScale(Leg.Normal)).GetSafeNormal();
+        Leg.LastConfirmedHit.ImpactPoint=Leg.Contact;Leg.LastConfirmedHit.Location=Leg.Contact;
+        Leg.LastConfirmedHit.ImpactNormal=Leg.LastConfirmedHit.Normal=Leg.Normal;
+        if (Interaction && Interaction->Feet[Index].bContact) Interaction->Feet[Index].Contact.Hit=Leg.LastConfirmedHit;
+        ++Carried;
+    }
+    if (Carried>0)
+    {
+        Plan.Ready=false;Plan.Settled=false;Plan.Recovery=FRecovery();
+        if (Deck && Deck->IsParked()) Deck->CarrySupport((After.GetLocation()-Before.GetLocation())*(float(Carried)/Legs.Num()));
+    }
+}
+
+void UQuadFootStepComponent::ToggleMovementDamping()
+{
+    bMovementDampingEnabled=!bMovementDampingEnabled;
+    Plan.Settled=false;Plan.Quiet=0;
+    if(auto* Arm=GetOwner()->FindComponentByClass<USpringArmComponent>())
+    {
+        if(!bCachedCameraLag)
+        {
+            bOriginalCameraLag=Arm->bEnableCameraLag;bOriginalRotationLag=Arm->bEnableCameraRotationLag;
+            bCachedCameraLag=true;
+        }
+        Arm->bEnableCameraLag=bMovementDampingEnabled && bOriginalCameraLag;
+        Arm->bEnableCameraRotationLag=bMovementDampingEnabled && bOriginalRotationLag;
+    }
+    UQuadDeckComponent::Notify(bMovementDampingEnabled ? TEXT("机甲移动阻尼：开") : TEXT("机甲移动阻尼：关"));
 }

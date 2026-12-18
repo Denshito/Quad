@@ -1,4 +1,5 @@
-#include "QuadFootInteractionComponent.h"
+﻿#include "QuadFootInteractionComponent.h"
+#include "QuadTube1.h"
 
 #include "Components/PrimitiveComponent.h"
 #include "Components/SkeletalMeshComponent.h"
@@ -215,4 +216,22 @@ void UQuadFootInteractionComponent::EndPlay(const EEndPlayReason::Type Reason)
 {
 	ResetFeet(0);
 	Super::EndPlay(Reason);
+}
+
+void UQuadFootInteractionComponent::EndGripsForLockedReceiver(UObject* Receiver)
+{
+    for (int32 Index=0;Index<Feet.Num();++Index)
+    {
+        FFoot& Foot=Feet[Index];
+        if (Foot.GripMode==EQuadGripMode::None || Foot.GripReceiver.Get()!=Receiver) continue;
+        if (USceneComponent* Anchor=Foot.Anchor.Get())
+            Foot.GripTarget=Foot.FootInAnchor*Anchor->GetComponentTransform();
+        ReleaseGrip(Index,EQuadGripEndReason::Released);
+    }
+}
+
+bool UQuadFootInteractionComponent::IsGrippingTube(int32 LegID) const
+{
+    return Feet.IsValidIndex(LegID) && Feet[LegID].GripMode!=EQuadGripMode::None
+        && Feet[LegID].GripReceiver.IsValid() && Feet[LegID].GripReceiver->IsA<AQuadTube1>();
 }

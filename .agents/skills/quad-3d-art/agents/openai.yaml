@@ -1,0 +1,4 @@
+interface:
+  display_name: "四足的壁外冒险 · 3D 资产制作与验收"
+  short_description: "按项目基准制作或检查像素风模型、UV、PBR 贴图与 UE 导入设置"
+  default_prompt: "使用 $quad-3d-art 按项目规范检查这个 3D 资产，列出实测结果、需要修正的地方和待实机验证的项目。"
